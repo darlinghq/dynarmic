@@ -291,9 +291,11 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 }  // anonymous namespace
 
 struct ExceptionHandler::Impl final {
-    Impl(u64 code_begin_, u64 code_end_)
+    Impl(u64 code_begin_, u64 code_end_, u64 extra_begin_ = 0, u64 extra_end_ = 0)
             : code_begin(code_begin_)
-            , code_end(code_end_) {
+            , code_end(code_end_)
+            , extra_begin(extra_begin_)
+            , extra_end(extra_end_) {
         RegisterHandler();
     }
 
@@ -303,14 +305,22 @@ struct ExceptionHandler::Impl final {
         cbi.code_end = code_end;
         cbi.cb = cb;
         sig_handler->AddCodeBlock(cbi);
+        if (extra_end > extra_begin) {  // x86Sim: the code cache's overflow region (BlockOfCode::SwitchToOverflow)
+            cbi.code_begin = extra_begin;
+            cbi.code_end = extra_end;
+            sig_handler->AddCodeBlock(cbi);
+        }
     }
 
     ~Impl() {
         sig_handler->RemoveCodeBlock(code_begin);
+        if (extra_end > extra_begin) {
+            sig_handler->RemoveCodeBlock(extra_begin);
+        }
     }
 
 private:
-    u64 code_begin, code_end;
+    u64 code_begin, code_end, extra_begin, extra_end;
 };
 
 ExceptionHandler::ExceptionHandler() = default;
@@ -320,7 +330,8 @@ ExceptionHandler::~ExceptionHandler() = default;
 void ExceptionHandler::Register(X64::BlockOfCode& code) {
     const u64 code_begin = mcl::bit_cast<u64>(code.getCode());
     const u64 code_end = code_begin + code.GetTotalCodeSize();
-    impl = std::make_unique<Impl>(code_begin, code_end);
+    const u64 extra_begin = mcl::bit_cast<u64>(code.OverflowBase());
+    impl = std::make_unique<Impl>(code_begin, code_end, extra_begin, extra_begin ? extra_begin + code.OverflowSize() : 0);
 }
 #elif defined(MCL_ARCHITECTURE_ARM64)
 void ExceptionHandler::Register(oaknut::CodeBlock& mem, std::size_t size) {

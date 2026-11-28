@@ -697,7 +697,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     }
 
     const u8* begin = static_cast<const u8*>(code.GetCodeBegin());
-    const u8* end = code.getCurr<const u8*>();
+    const u8* end = code.MainCodeEnd();  // x86Sim: blocks in the overflow region are not saved
     if (!begin || end < begin) {
         return 0;
     }
@@ -3015,6 +3015,9 @@ void A64EmitX64::WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationD
     const u64 site_addr = reinterpret_cast<u64>(site);
     ASSERT((site_addr & 7) == 0);
     u64 head;
+    if (target_code_ptr && !BlockOfCode::InRel32Reach(reinterpret_cast<const u8*>(site) + 8, target_code_ptr)) {
+        target_code_ptr = nullptr;  // x86Sim: main region <-> overflow region beyond rel32: stays unlinked
+    }
     if (!target_code_ptr) {
         head = UnlinkedHead(target_desc);
     } else {
@@ -3076,6 +3079,9 @@ void A64EmitX64::EmitSharedPatchSite(int kind, const IR::LocationDescriptor& tar
 }
 
 void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+    if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
+        target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
+    }
     if (conf.shared_translations) {
         return EmitSharedPatchSite(0, target_desc, target_code_ptr);
     }
@@ -3091,6 +3097,9 @@ void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr 
 }
 
 void A64EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+    if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
+        target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
+    }
     if (conf.shared_translations) {
         return EmitSharedPatchSite(1, target_desc, target_code_ptr);
     }
@@ -3106,6 +3115,9 @@ void A64EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr 
 }
 
 void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+    if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
+        target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
+    }
     if (conf.shared_translations) {
         return EmitSharedPatchSite(2, target_desc, target_code_ptr);
     }

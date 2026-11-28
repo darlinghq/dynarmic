@@ -72,6 +72,15 @@ public:
                                            std::uint64_t cache_lo, std::uint64_t cache_hi, bool shared_image = false);
     /// x86Sim: place the next code cache at this address if free (shared AOT image: same layout in every process).
     static void SetCodeCacheAddress(std::uint64_t address);
+    /// x86Sim: the next code cache also reserves an overflow region of up to `bytes` ending at `end`, where new code
+    /// goes once the cache is full (shared translations never free code). It must be within rel32 reach of the cache's
+    /// first MBs (prelude, constant pool); a smaller region is taken when the range is partly in use, none if no 64 MB fit.
+    static void SetCodeCacheOverflow(std::uint64_t end, std::size_t bytes);
+    /// x86Sim: bytes of the overflow region in use (0: still in the main code cache) and its size
+    static std::uint64_t OverflowUsed(SharedCode& shared);
+    static std::uint64_t OverflowSize(SharedCode& shared);
+    /// x86Sim: one-line notices (e.g. the switch to the overflow region) go here instead of stderr
+    static void SetNoticeHook(void (*hook)(const char* line));
     /// x86Sim RAM 13: page of host-call stubs (RWX, 16 bytes per stub) every CallFunction goes through.
     static void SetHostCallStubs(void* base, std::size_t bytes);
     /// x86Sim: FastDispatch table entries (power of two, 4K-1M) for emitters created after this call.

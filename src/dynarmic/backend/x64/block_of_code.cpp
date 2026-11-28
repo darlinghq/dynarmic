@@ -19,6 +19,7 @@
 #    include <sys/sysctl.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -62,6 +63,16 @@ std::atomic<u64> g_next_code_cache_address{0};
 
 void SetNextCodeCacheAddress(u64 address) {
     g_next_code_cache_address = address;
+}
+
+namespace {
+std::atomic<u64> g_next_overflow_end{0};
+std::atomic<size_t> g_next_overflow_bytes{0};
+}  // namespace
+
+void SetNextOverflowRegion(u64 end, size_t bytes) {
+    g_next_overflow_end = end;
+    g_next_overflow_bytes = bytes;
 }
 
 namespace {
@@ -275,11 +286,96 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
         : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
         , cb(std::move(cb))
         , jsi(jsi)
+        , main_top(top_)
+        , main_max(maxSize_)
         , constant_pool(*this, CONSTANT_POOL_SIZE)
         , host_features(GetHostFeatures()) {
+#ifndef _WIN32
+    // x86Sim: reserve the overflow region now (address space only: PROT_NONE, no commit), so nothing else takes the
+    // range below the code cache by the time this region fills. Halved until it fits; none below 64 MB.
+    const u64 ov_end = g_next_overflow_end.exchange(0) & ~u64(0xFFF);
+    size_t ov_bytes = g_next_overflow_bytes.exchange(0) & ~size_t(0xFFF);
+    for (; ov_end && ov_bytes >= (64u << 20); ov_bytes /= 2) {
+        void* p = mmap(reinterpret_cast<void*>(ov_end - ov_bytes), ov_bytes, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) {
+            continue;
+        }
+        // every byte of the region must reach the prelude and constant pool (the main region's first MBs)
+        if (!InRel32Reach(p, main_top + PRELUDE_COMMIT_SIZE + CONSTANT_POOL_SIZE) || !InRel32Reach(main_top, static_cast<u8*>(p) + ov_bytes)) {
+            munmap(p, ov_bytes);
+            continue;
+        }
+        overflow_top = static_cast<u8*>(p);
+        overflow_size = ov_bytes;
+        NameVma(p, ov_bytes, "a64:codecache-overflow");
+        break;
+    }
+#endif
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
     GenRunCode(rcp);
+}
+
+BlockOfCode::~BlockOfCode() {
+    SelectRegion(false);  // Xbyak frees top_
+#ifndef _WIN32
+    if (overflow_top) {
+        munmap(overflow_top, overflow_size);
+    }
+#endif
+}
+
+void BlockOfCode::SelectRegion(bool overflow) {
+    if (overflow == in_overflow) {
+        return;
+    }
+    if (overflow) {
+        top_ = overflow_top;
+        maxSize_ = overflow_size;
+    } else {
+        top_ = main_top;
+        maxSize_ = main_max;
+    }
+    in_overflow = overflow;
+}
+
+// The overflow region is used in slabs from its top (next to the main region) down: the first slabs are within rel32
+// reach of most of the main region (the AOT image), so their blocks link to image blocks directly.
+bool BlockOfCode::SwitchToOverflow() {
+#ifdef _WIN32
+    return false;
+#else
+    if (!overflow_top) {
+        return false;
+    }
+    const u8* hi = in_overflow ? slab_lo : overflow_top + overflow_size;
+    if (hi <= overflow_top) {
+        return false;
+    }
+    if (!overflow_ready) {
+        if (mprotect(overflow_top, overflow_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            return false;
+        }
+        overflow_ready = true;
+    }
+    if (!in_overflow) {
+        main_end = getCurr<const u8*>();
+    }
+    constexpr size_t kSlab = 64u << 20;
+    slab_lo = hi - std::min<size_t>(kSlab, static_cast<size_t>(hi - overflow_top));
+    slab_hi = hi;
+    SelectRegion(true);
+    setSize(static_cast<size_t>(slab_lo - overflow_top));
+    return true;
+#endif
+}
+
+size_t BlockOfCode::OverflowUsed() const {
+    if (!in_overflow) {
+        return 0;
+    }
+    return static_cast<size_t>(overflow_top + overflow_size - slab_hi) + static_cast<size_t>(getCurr<const u8*>() - slab_lo);
 }
 
 void BlockOfCode::PreludeComplete() {
@@ -294,7 +390,7 @@ void BlockOfCode::EnableWriting() {
 #    ifdef _WIN32
     ProtectMemory(getCode(), committed_size, false);
 #    else
-    ProtectMemory(getCode(), maxSize_, false);
+    ProtectMemory(getCode(), main_max, false);
 #    endif
 #endif
 }
@@ -304,7 +400,7 @@ void BlockOfCode::DisableWriting() {
 #    ifdef _WIN32
     ProtectMemory(getCode(), committed_size, true);
 #    else
-    ProtectMemory(getCode(), maxSize_, true);
+    ProtectMemory(getCode(), main_max, true);
 #    endif
 #endif
 }
@@ -317,6 +413,9 @@ void BlockOfCode::ClearCache() {
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
     const u8* current_ptr = getCurr<const u8*>();
+    if (in_overflow) {  // x86Sim: the current slab
+        return current_ptr < slab_hi ? static_cast<size_t>(slab_hi - current_ptr) : 0;
+    }
     if (current_ptr >= &top_[maxSize_])
         return 0;
     return &top_[maxSize_] - current_ptr;
@@ -570,7 +669,7 @@ CodePtr BlockOfCode::GetCodeBegin() const {
 }
 
 size_t BlockOfCode::GetTotalCodeSize() const {
-    return maxSize_;
+    return main_max;
 }
 
 void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size, bool zero) {
@@ -589,8 +688,11 @@ void* BlockOfCode::AllocateFromCodeSpace(size_t alloc_size, bool zero) {
 }
 
 void BlockOfCode::SetCodePtr(CodePtr code_ptr) {
+    // x86Sim: the region holding code_ptr becomes current (a patch site in the other region, then back)
+    const u8* p = reinterpret_cast<const u8*>(code_ptr);
+    SelectRegion(overflow_ready && p >= overflow_top && p <= overflow_top + overflow_size);
     // The "size" defines where top_, the insertion point, is.
-    size_t required_size = reinterpret_cast<const u8*>(code_ptr) - getCode();
+    size_t required_size = p - top_;
     setSize(required_size);
 }
 

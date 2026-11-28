@@ -46,11 +46,15 @@ void SetHostCallStubs(void* base, size_t bytes);
 /// Stub address for a host function, 0 when no stub page is set, it is full, or it is out of rel32 reach of `from`.
 u64 HostCallStub(u64 target, u64 from);
 void SetFastDispatchEntries(size_t n);  // x86Sim: entries (power of two) of FastDispatch tables made after this
+/// x86Sim: the next BlockOfCode reserves an overflow code region of up to `bytes` ending at `end` (see
+/// BlockOfCode::SwitchToOverflow). 0 bytes: none.
+void SetNextOverflowRegion(u64 end, size_t bytes);
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
 public:
     BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
     BlockOfCode(const BlockOfCode&) = delete;
+    ~BlockOfCode();
 
     /// Call when external emitters have finished emitting their preludes.
     void PreludeComplete();
@@ -157,6 +161,28 @@ public:
     CodePtr GetCodeBegin() const;
     size_t GetTotalCodeSize() const;
 
+    /// x86Sim: the main code region (prelude, constant pool, AOT image, live code) whichever region is current.
+    /// Shadows Xbyak's getCode(), which follows the current region (top_).
+    const u8* getCode() const { return main_top; }
+    template<class F>
+    F getCode() const { return reinterpret_cast<F>(main_top); }
+    /// x86Sim: shared translations never free code, so a full main region used to abort the process. When an
+    /// overflow region was reserved (SetNextOverflowRegion), new code goes on there: it sits below the main region,
+    /// within rel32 reach of the prelude and the constant pool. Each call moves to its next (lower) 64 MB slab;
+    /// false when there is none left. SpaceRemaining() is the current slab's.
+    bool SwitchToOverflow();
+    bool InOverflow() const { return in_overflow; }
+    size_t OverflowSize() const { return overflow_size; }
+    size_t OverflowUsed() const;
+    const u8* OverflowBase() const { return overflow_top; }
+    /// x86Sim: end of the code written in the main region (getCurr() until the switch to the overflow region)
+    const u8* MainCodeEnd() const { return in_overflow ? main_end : getCurr<const u8*>(); }
+    /// x86Sim: whether a rel32 jump at `from` can reach `to`
+    static bool InRel32Reach(const void* from, const void* to) {
+        const s64 d = reinterpret_cast<s64>(to) - reinterpret_cast<s64>(from);
+        return d > -0x7fff0000ll && d < 0x7fff0000ll;
+    }
+
     /// x86Sim: constant-pool snapshot for persistent JIT cache (RIP targets in prelude).
     const u8* GetConstantPoolData() const { return constant_pool.Data(); }
     size_t GetConstantPoolUsedBytes() const { return constant_pool.UsedBytes(); }
@@ -216,6 +242,18 @@ private:
     bool prelude_complete = false;
     bool* call_flag = nullptr;
     CodePtr code_begin = nullptr;
+
+    // x86Sim: regions (Xbyak's top_ / maxSize_ follow the current one; SetCodePtr selects by address)
+    void SelectRegion(bool overflow);
+    u8* main_top = nullptr;
+    size_t main_max = 0;
+    u8* overflow_top = nullptr;
+    size_t overflow_size = 0;
+    bool overflow_ready = false;  // made executable (SwitchToOverflow)
+    bool in_overflow = false;
+    const u8* main_end = nullptr;
+    const u8* slab_lo = nullptr;  // the overflow slab in use
+    const u8* slab_hi = nullptr;
 
 #ifdef _WIN32
     size_t committed_size = 0;

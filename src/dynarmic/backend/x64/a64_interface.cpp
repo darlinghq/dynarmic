@@ -164,6 +164,27 @@ void Jit::SetCodeCacheAddress(std::uint64_t address) {
     Backend::X64::SetNextCodeCacheAddress(address);
 }
 
+namespace {
+void (*g_notice_hook)(const char*) = nullptr;
+}  // namespace
+
+void Jit::SetNoticeHook(void (*hook)(const char* line)) {
+    g_notice_hook = hook;
+}
+
+void Jit::SetCodeCacheOverflow(std::uint64_t end, std::size_t bytes) {
+    Backend::X64::SetNextOverflowRegion(end, bytes);
+}
+
+std::uint64_t Jit::OverflowUsed(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.block_of_code.OverflowUsed();
+}
+
+std::uint64_t Jit::OverflowSize(SharedCode& shared) {
+    return shared.block_of_code.OverflowSize();
+}
+
 void Jit::SetHostCallStubs(void* base, std::size_t bytes) {
     Backend::X64::SetHostCallStubs(base, bytes);
 }
@@ -818,9 +839,23 @@ private:
             }
 
             constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+            const bool first_overflow = !block_of_code.InOverflow();
+            if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE && conf.shared_translations && block_of_code.SwitchToOverflow() && first_overflow) {
+                // x86Sim: a large AOT image leaves little of the cache for this process's own code; new code goes on in
+                // the overflow region below the cache (blocks there link to the rest only within rel32 reach).
+                char line[192];
+                std::snprintf(line, sizeof line, "dynarmic: shared code cache full (%zu MB, %llu blocks): new code goes to the %zu MB overflow region",
+                              conf.code_cache_size >> 20, static_cast<unsigned long long>(shared->stats.blocks), block_of_code.OverflowSize() >> 20);
+                if (g_notice_hook) {
+                    g_notice_hook(line);
+                } else {
+                    std::fprintf(stderr, "%s\n", line);
+                }
+            }
             if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
                 // Shared code is never freed: other threads may be inside it (or return into it from native calls).
-                ASSERT_MSG(!conf.shared_translations, "dynarmic: shared code cache full ({} bytes)", conf.code_cache_size);
+                ASSERT_MSG(!conf.shared_translations, "dynarmic: shared code cache full ({} bytes{})", conf.code_cache_size,
+                           block_of_code.InOverflow() ? " and its overflow region" : "");
                 // Immediately evacuate cache
                 invalidate_entire_cache = true;
                 PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
