@@ -308,7 +308,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     };
 
     // Start emitting.
-    code.align();
+    // x86Sim Load 1: block entries 4-byte aligned (were 16). With the two guard int3s a block's tail padding averaged
+    // ~10 bytes: ~10% of the AOT image, whose slab cannot hold the whole hot set, and of every hot code line.
+    code.align(4);
     const u8* const entrypoint = code.getCurr();
     if (g_bc_on && !ctx.IsSingleStep()) {
         if (!g_bc_counts) {
@@ -401,7 +403,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
     }
-    code.int3();
+    if (!ctx.deferred_emits.empty()) {
+        code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
+    }
 
     const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
 
@@ -2293,6 +2297,22 @@ void A64EmitX64::GenTerminalHandlers() {
         code.ret();
         PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a64_fast_dispatch_table_lookup");
     }
+
+    // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
+    // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
+    // loop. The `mov [r15 + pc], rax` was 7 bytes in every exit, dead once linked (~a fifth of the bytes of hot code
+    // lines with the alignment padding), in the image code the AOT slab cannot fit all of.
+    code.align();
+    terminal_handler_store_pc_return = code.getCurr<const void*>();
+    code.mov(qword[r15 + JSO(pc)], rax);
+    code.jmp(code.GetReturnFromRunCodeAddress());
+    terminal_handler_store_pc_dispatch = code.getCurr<const void*>();
+    code.mov(qword[r15 + JSO(pc)], rax);
+    if (conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint) {
+        code.jmp(terminal_handler_fast_dispatch_hint);
+    } else {
+        code.jmp(code.GetReturnFromRunCodeAddress());
+    }
 }
 
 void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
@@ -3035,7 +3055,7 @@ void A64EmitX64::WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationD
             bytes[1] = kind == 0 ? 0x8F : 0x84;
             std::memcpy(bytes + 2, &rel32, 4);
             bytes[6] = 0xEB;  // jmp short over the unlinked tail to the end of the site
-            bytes[7] = 23 - 8;
+            bytes[7] = static_cast<u8>(SharedSiteSize(kind) - 8);
         }
         std::memcpy(&head, bytes, 8);
     }
@@ -3055,21 +3075,19 @@ void A64EmitX64::EmitSharedPatchSite(int kind, const IR::LocationDescriptor& tar
     code.db(0x48);
     code.db(0xB8);
     code.dq(A64::LocationDescriptor{target_desc}.PC());
-    code.mov(qword[r15 + JSO(pc)], rax);
     // x86Sim RAM 14: an unlinked site goes on through the fast dispatch probe (in the JIT, no Run() round trip) when
     // the halt check has passed (JZ) or is not wanted (JMP). AOT image sites are no longer linked to live-translated
     // code (that wrote into the shared image pages: ~1 GB of private copies per iPhone), so this is their common path.
-    const void* unlinked = kind != 0 && conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint
-                               ? terminal_handler_fast_dispatch_hint
-                               : code.GetReturnFromRunCodeAddress();
+    // Load 1: the prelude's store-pc entries write rax (the head's PC) to the JIT state: sites are 16 / 15 bytes.
+    const void* unlinked = kind != 0 ? terminal_handler_store_pc_dispatch : terminal_handler_store_pc_return;
     if (kind == 0) {
-        code.jg(code.GetReturnFromRunCodeAddress());
+        code.jg(unlinked);
     } else if (kind == 1) {
         code.jz(unlinked);
     } else {
         code.jmp(unlinked);
     }
-    code.EnsurePatchLocationSize(site, kind == 2 ? 22 : 23);
+    code.EnsurePatchLocationSize(site, SharedSiteSize(kind));
     u64 head;
     std::memcpy(&head, site, 8);
     ASSERT(head == UnlinkedHead(target_desc));

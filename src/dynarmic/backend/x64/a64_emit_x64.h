@@ -218,6 +218,11 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
+    // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
+    const void* terminal_handler_store_pc_dispatch = nullptr;
+    const void* terminal_handler_store_pc_return = nullptr;
+    // a shared link site: 10-byte `mov rax, pc` head + jcc (6) / jmp (5)
+    static constexpr size_t SharedSiteSize(int kind) { return kind == 2 ? 15 : 16; }
     // x86Sim Perf 1: the code pointer of an RSB entry whose target is not linked (not translated yet, or a site in
     // the mapped AOT image, whose sites are only linked at load to blocks of the image). It was ReturnFromRunCode:
     // the dispatcher's C++ LookupBlock on every such return, even when the RSB predicted it (cold Settings: ~77M
