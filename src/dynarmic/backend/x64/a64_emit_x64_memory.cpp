@@ -10,6 +10,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include <mcl/scope_exit.hpp>
 #include <mcl/type_traits/integer_of_size.hpp>
 #include <xbyak/xbyak.h>
 
@@ -111,6 +112,14 @@ void A64EmitX64::GenMemory128Accessors() {
 }
 
 void A64EmitX64::GenFastmemFallbacks() {
+    for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+        m->reserve(2048);
+    }
+    SCOPE_EXIT {
+        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
+            m->shrink_to_fit();
+        }
+    };
     const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
         {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
