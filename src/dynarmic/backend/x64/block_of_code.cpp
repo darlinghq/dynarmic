@@ -194,6 +194,9 @@ void ProtectMemory(const void* base, size_t size, bool is_executable) {
 }
 #endif
 
+}  // anonymous namespace
+
+// x86Sim: not file-local, so the persistent cache can key code by the features it was emitted for (Jit::HostFeatures)
 HostFeature GetHostFeatures() {
     HostFeature features = {};
 
@@ -266,6 +269,8 @@ HostFeature GetHostFeatures() {
 
     return features;
 }
+
+namespace {
 
 #ifdef __APPLE__
 bool IsUnderRosetta() {
