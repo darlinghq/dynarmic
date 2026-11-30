@@ -66,6 +66,9 @@ public:
     static std::size_t SavePersistentCache(SharedCode& shared, const std::string& path,
                                            const std::uint8_t cache_uuid[16], std::uint64_t build_id,
                                            std::uint64_t cache_lo, std::uint64_t cache_hi);
+    /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one
+    /// set is not safe to load under another: a persistent cache's key holds them.
+    static std::uint64_t HostFeatures();
     /// Load a previously saved cache. Returns blocks restored, or 0 on mismatch/failure.
     static std::size_t LoadPersistentCache(SharedCode& shared, const std::string& path,
                                            const std::uint8_t cache_uuid[16], std::uint64_t build_id,

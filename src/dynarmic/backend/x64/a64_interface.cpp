@@ -217,6 +217,10 @@ std::size_t Jit::SavePersistentCache(SharedCode& shared, const std::string& path
     return shared.emitter.SavePersistentCache(path, cache_uuid, build_id, cache_lo, cache_hi);  // locks itself
 }
 
+std::uint64_t Jit::HostFeatures() {
+    return static_cast<std::uint64_t>(GetHostFeatures());
+}
+
 std::size_t Jit::LoadPersistentCache(SharedCode& shared, const std::string& path,
                                      const std::uint8_t cache_uuid[16], std::uint64_t build_id,
                                      std::uint64_t cache_lo, std::uint64_t cache_hi, bool shared_image) {

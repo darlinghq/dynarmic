@@ -50,6 +50,9 @@ void SetFastDispatchEntries(size_t n);  // x86Sim: entries (power of two) of Fas
 /// BlockOfCode::SwitchToOverflow). 0 bytes: none.
 void SetNextOverflowRegion(u64 end, size_t bytes);
 
+/// The host CPU features the emitter uses (Xbyak's CPUID view; DYNARMIC_ENABLE_CPU_FEATURE_DETECTION=0: none).
+HostFeature GetHostFeatures();
+
 class BlockOfCode final : public Xbyak::CodeGenerator {
 public:
     BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
