@@ -395,7 +395,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_flags_hold_nzcv = false;  // its sub changed the host flags
         host_zf_is_check_bit = false;
     }
+    block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
     EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     code.int3();
@@ -527,7 +529,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     }
     code.mov(qword[r15 + JSO(pc)], rax);
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+    if (InlineFastDispatch()) {
+        // x86Sim Typing 1: the IMP's fast dispatch probe here (its own indirect jump; FPCR is the block's)
+        block_sets_fpcr = false;
+        EmitInlineFastDispatch(location, true);
+        block_sets_fpcr = true;
+    } else if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.jmp(terminal_handler_fast_dispatch_hint);
     } else {
         code.ReturnFromRunCode();
@@ -2945,7 +2952,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
     }
 }
 
-void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
+void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
         code.ReturnFromRunCode();
         return;
@@ -2956,13 +2963,19 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, 
     // of the time, a third of all mispredicts in a cold Settings launch). Same steps as GenTerminalHandlers'
     // handler; a stale generation or a mismatch goes to the shared handlers, which do the rest as before.
     if (conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-        code.mov(rdx, qword[r15 + JSO(pc)]);  // Perf 14: not rbp (pinned)
-        code.mov(rcx, A64::LocationDescriptor::pc_mask);
-        code.and_(rcx, rdx);
-        code.mov(ebx, dword[r15 + JSO(fpcr)]);
-        code.and_(ebx, A64::LocationDescriptor::fpcr_mask);
-        code.shl(rbx, A64::LocationDescriptor::fpcr_shift);
-        code.or_(rbx, rcx);
+        if (block_sets_fpcr) {
+            code.mov(rdx, qword[r15 + JSO(pc)]);  // Perf 14: not rbp (pinned)
+            code.mov(rcx, A64::LocationDescriptor::pc_mask);
+            code.and_(rcx, rdx);
+            code.mov(ebx, dword[r15 + JSO(fpcr)]);
+            code.and_(ebx, A64::LocationDescriptor::fpcr_mask);
+            code.shl(rbx, A64::LocationDescriptor::fpcr_shift);
+            code.or_(rbx, rcx);
+        } else {
+            // x86Sim Typing 1: the FPCR this block was entered with (no load, no mask)
+            code.mov(rbx, qword[r15 + JSO(pc)]);
+            EmitStaticLocationDescriptor(initial_location, rbx);
+        }
         code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
         code.mov(rcx, qword[rcx]);
         code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
@@ -2981,13 +2994,71 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, 
     code.jmp(terminal_handler_pop_rsb_hint);
 }
 
-void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
+void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
         code.ReturnFromRunCode();
         return;
     }
+    if (InlineFastDispatch()) {
+        EmitInlineFastDispatch(initial_location, false);
+        return;
+    }
 
     code.jmp(terminal_handler_fast_dispatch_hint);
+}
+
+// x86Sim Typing 1: the fast dispatch probe of an indirect branch (br / blr, objc_msgSend's IMP) inline, as Perf 7 did
+// for returns: every site has its own `jmp rax`, which the host's indirect predictor keys on (one shared jump for all of
+// them in the handler), and a block that does not write FPCR knows its exit's FPCR bits. The hit path only: a miss (or
+// the other thread's torn entry) goes to the shared handler, which probes again and looks the block up. Same hash, table
+// and entry format as GenTerminalHandlers; the table address is relocated (FastDispatchTable), its mask is per process
+// (A64JitState::fd_mask). The guest PC is in [r15 + pc] (and in rax when pc_in_rax).
+bool A64EmitX64::InlineFastDispatch() const {
+    return conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch) && code.HasHostFeature(HostFeature::SSE42);
+}
+
+void A64EmitX64::EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc) {
+    // rbx = LocationDescriptor{pc, FPCR of `location`}.UniqueHash()
+    static_assert(A64::LocationDescriptor::pc_mask == 0x00FF'FFFF'FFFF'FFFFull);
+    const u64 hi = static_cast<u64>(A64::LocationDescriptor{location}.FPCR().Value() & A64::LocationDescriptor::fpcr_mask)
+                   << A64::LocationDescriptor::fpcr_shift;
+    if (pc != rbx) {
+        code.mov(rbx, pc);
+    }
+    code.shl(rbx, 8);
+    code.shr(rbx, 8);
+    if (hi) {
+        code.mov(rcx, hi);
+        code.or_(rbx, rcx);
+    }
+}
+
+void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax) {
+    if (block_sets_fpcr) {
+        code.mov(rdx, qword[r15 + JSO(pc)]);
+        code.mov(rcx, A64::LocationDescriptor::pc_mask);
+        code.and_(rcx, rdx);
+        code.mov(ebx, dword[r15 + JSO(fpcr)]);
+        code.and_(ebx, A64::LocationDescriptor::fpcr_mask);
+        code.shl(rbx, A64::LocationDescriptor::fpcr_shift);
+        code.or_(rbx, rcx);
+    } else if (pc_in_rax) {
+        EmitStaticLocationDescriptor(location, rax);
+    } else {
+        code.mov(rbx, qword[r15 + JSO(pc)]);
+        EmitStaticLocationDescriptor(location, rbx);
+    }
+    EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.data()), RelocKind::FastDispatchTable);
+    code.mov(rdx, rbx);
+    code.crc32(rdx, rsi);
+    code.and_(edx, dword[r15 + JSO(fd_mask)]);
+    code.movdqa(xmm0, xword[rsi + rdx]);
+    code.movq(rax, xmm0);
+    code.not_(rax);
+    code.cmp(rbx, rax);
+    code.jne(terminal_handler_fast_dispatch_hint);
+    code.pextrq(rax, xmm0, 1);
+    code.jmp(rax);
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {

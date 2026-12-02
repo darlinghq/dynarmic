@@ -146,6 +146,12 @@ public:
 
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
+    // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
+    void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
+    void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
+    bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
+    bool InlineFastDispatch() const;
+    u32 FastDispatchMask() const { return static_cast<u32>(fast_dispatch_table_mask); }
 
 protected:
     const A64::UserConfig conf;
