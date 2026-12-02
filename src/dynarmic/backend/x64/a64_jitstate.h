@@ -101,6 +101,9 @@ struct A64JitState {
     // FastDispatch entry).
     const volatile std::uint64_t* invalidate_gen_ptr = nullptr;
     std::uint64_t rsb_gen = 0;
+    // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
+    // that block code inlines (shared image code cannot embed it)
+    std::uint32_t fd_mask = 0;
 };
 
 #ifdef _MSC_VER

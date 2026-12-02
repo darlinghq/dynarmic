@@ -295,6 +295,7 @@ public:
             jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
             jit_state.rsb_gen = rsb_invalidate_gen;
         }
+        jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
         is_executing = true;
         ++run_depth;
