@@ -363,6 +363,94 @@ TEST_CASE("A64: URSHL", "[a64]") {
     CHECK(jit.GetVector(9) == Vector{0x0000000000000002, 0x12db8b8280e0ba});
 }
 
+TEST_CASE("A64: SQRSHL, UQRSHL", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{&env}};
+
+    env.code_mem.emplace_back(0x6ea15c02);  // UQRSHL v2.4s, v0.4s, v1.4s
+    env.code_mem.emplace_back(0x14000000);  // B .
+    env.code_mem.emplace_back(0x4ea15c02);  // SQRSHL v2.4s, v0.4s, v1.4s
+    env.code_mem.emplace_back(0x14000000);  // B .
+
+    // Lanes: 0x7FFFFFFF << 1, INT_MIN >> 1 (shift is the low byte only), 5 >> 1, -5 >> 1
+    jit.SetVector(0, {0x80000000'7FFFFFFF, 0xFFFFFFFB'00000005});
+    jit.SetVector(1, {0x123456FF'00000001, 0x000000FF'000000FF});
+    jit.SetFpsr(0);
+    jit.SetPC(0);
+    env.ticks_left = 2;
+    jit.Run();
+    REQUIRE(jit.GetVector(2) == Vector{0x40000000'FFFFFFFE, 0x7FFFFFFE'00000003});
+    REQUIRE(FP::FPSR{jit.GetFpsr()}.QC() == false);
+
+    jit.SetPC(8);
+    env.ticks_left = 2;
+    jit.Run();
+    REQUIRE(jit.GetVector(2) == Vector{0xC0000000'7FFFFFFF, 0xFFFFFFFE'00000003});
+    REQUIRE(FP::FPSR{jit.GetFpsr()}.QC() == true);
+}
+
+TEST_CASE("A64: SQRSHL, UQRSHL edge values", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{&env}};
+
+    env.code_mem.emplace_back(0x0e215c03);  // SQRSHL v3.8b, v0.8b, v1.8b
+    env.code_mem.emplace_back(0x5ee85cc4);  // SQRSHL d4, d6, d8
+    env.code_mem.emplace_back(0x7ee85ce5);  // UQRSHL d5, d7, d8
+    env.code_mem.emplace_back(0x5e6b5d49);  // SQRSHL h9, h10, h11
+    env.code_mem.emplace_back(0x6eee5dac);  // UQRSHL v12.2d, v13.2d, v14.2d
+    env.code_mem.emplace_back(0x14000000);  // B .
+
+    // Bytes (low to high): 127 << 1, -128 << 1, 1 << 7, -1 >> 128, 64 << 1, -64 << 1, 16 >> 4, 0 << 127
+    jit.SetVector(0, {0x0010C040FF01807F, 0x1111111111111111});
+    jit.SetVector(1, {0x7FFC010180070101, 0x2222222222222222});
+    jit.SetVector(3, {0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF});
+    jit.SetVector(6, {0x8000000000000000, 0x1234});
+    jit.SetVector(7, {0xFFFFFFFFFFFFFFFF, 0x1234});
+    jit.SetVector(8, {0xC0, 0});
+    jit.SetVector(10, {0xAAAAAAAAAAAA4000, 0});
+    jit.SetVector(11, {0xBBBBBBBBBBBB0001, 0});
+    jit.SetVector(13, {0x0000000000000001, 0x8000000000000000});
+    jit.SetVector(14, {63, 1});
+    jit.SetFpsr(0);
+    jit.SetPC(0);
+    env.ticks_left = 6;
+    jit.Run();
+
+    REQUIRE(jit.GetVector(3) == Vector{0x0001807F007F807F, 0});
+    REQUIRE(jit.GetVector(4) == Vector{0, 0});
+    REQUIRE(jit.GetVector(5) == Vector{1, 0});
+    REQUIRE(jit.GetVector(9) == Vector{0x7FFF, 0});
+    REQUIRE(jit.GetVector(12) == Vector{0x8000000000000000, 0xFFFFFFFFFFFFFFFF});
+    REQUIRE(FP::FPSR{jit.GetFpsr()}.QC() == true);
+}
+
+TEST_CASE("A64: SQRSHRN, UQRSHRN, SQRSHRUN (scalar)", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{&env}};
+
+    env.code_mem.emplace_back(0x7f3f9e11);  // UQRSHRN s17, d16, #1
+    env.code_mem.emplace_back(0x7f1c8e72);  // SQRSHRUN h18, s19, #4
+    env.code_mem.emplace_back(0x14000000);  // B .
+    env.code_mem.emplace_back(0x5f3f9e0f);  // SQRSHRN s15, d16, #1
+    env.code_mem.emplace_back(0x14000000);  // B .
+
+    jit.SetVector(16, {0x00000000FFFFFFFF, 0});
+    jit.SetVector(19, {0x0000FFF8, 0});
+    jit.SetFpsr(0);
+    jit.SetPC(0);
+    env.ticks_left = 3;
+    jit.Run();
+    REQUIRE(jit.GetVector(17) == Vector{0x80000000, 0});
+    REQUIRE(jit.GetVector(18) == Vector{0x1000, 0});
+    REQUIRE(FP::FPSR{jit.GetFpsr()}.QC() == false);
+
+    jit.SetPC(12);
+    env.ticks_left = 2;
+    jit.Run();
+    REQUIRE(jit.GetVector(15) == Vector{0x7FFFFFFF, 0});
+    REQUIRE(FP::FPSR{jit.GetFpsr()}.QC() == true);
+}
+
 TEST_CASE("A64: XTN", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};

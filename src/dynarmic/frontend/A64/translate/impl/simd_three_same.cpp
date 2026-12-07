@@ -342,7 +342,7 @@ bool SaturatingArithmeticOperation(TranslatorVisitor& v, bool Q, Imm<2> size, Ve
     return true;
 }
 
-bool SaturatingShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Signedness sign) {
+bool SaturatingShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, Signedness sign, bool rounding = false) {
     if (size == 0b11 && !Q) {
         return v.ReservedValue();
     }
@@ -353,6 +353,13 @@ bool SaturatingShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec 
     const IR::U128 operand1 = v.V(datasize, Vn);
     const IR::U128 operand2 = v.V(datasize, Vm);
     const IR::U128 result = [&] {
+        if (rounding) {
+            if (sign == Signedness::Signed) {
+                return v.ir.VectorSignedSaturatedRoundingShiftLeft(esize, operand1, operand2);
+            }
+            return v.ir.VectorUnsignedSaturatedRoundingShiftLeft(esize, operand1, operand2);
+        }
+
         if (sign == Signedness::Signed) {
             return v.ir.VectorSignedSaturatedShiftLeft(esize, operand1, operand2);
         }
@@ -830,6 +837,10 @@ bool TranslatorVisitor::SQSHL_reg_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd)
     return SaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Signed);
 }
 
+bool TranslatorVisitor::SQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return SaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Signed, true);
+}
+
 bool TranslatorVisitor::SRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return RoundingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Signed);
 }
@@ -852,6 +863,10 @@ bool TranslatorVisitor::SSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
 
 bool TranslatorVisitor::UQSHL_reg_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return SaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Unsigned);
+}
+
+bool TranslatorVisitor::UQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return SaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, Signedness::Unsigned, true);
 }
 
 bool TranslatorVisitor::URSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
