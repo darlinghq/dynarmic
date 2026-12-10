@@ -71,7 +71,10 @@ bool Inst::IsSharedMemoryRead() const {
     case Opcode::A64ReadMemory64:
     case Opcode::A64ReadMemory128:
     case Opcode::A64AtomicRMW:
-    case Opcode::A64AtomicCAS:
+    case Opcode::A64AtomicCAS8:
+    case Opcode::A64AtomicCAS16:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
     case Opcode::A64AtomicCAS128:
         return true;
 
@@ -92,7 +95,10 @@ bool Inst::IsSharedMemoryWrite() const {
     case Opcode::A64WriteMemory64:
     case Opcode::A64WriteMemory128:
     case Opcode::A64AtomicRMW:
-    case Opcode::A64AtomicCAS:
+    case Opcode::A64AtomicCAS8:
+    case Opcode::A64AtomicCAS16:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
     case Opcode::A64AtomicCAS128:
         return true;
 
