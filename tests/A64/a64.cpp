@@ -1,5 +1,6 @@
 /* This file is part of the dynarmic project.
  * Copyright (c) 2018 MerryMage
+ * Copyright (C) 2026 Lubos Dolezel
  * SPDX-License-Identifier: 0BSD
  */
 
@@ -12,6 +13,37 @@
 
 using namespace Dynarmic;
 using namespace oaknut::util;
+
+TEST_CASE("A64: Hint callback configuration", "[a64]") {
+    class HintTestEnv final : public A64TestEnv {
+    public:
+        std::vector<A64::Exception> exceptions;
+
+        void ExceptionRaised(u64 pc, A64::Exception exception) override {
+            REQUIRE(pc == 0);
+            exceptions.push_back(exception);
+        }
+    };
+
+    for (const bool hook : {false, true}) {
+        CAPTURE(hook);
+        HintTestEnv env;
+        env.code_mem = {0xd503203f, 0xd2800540, 0x14000000};  // YIELD; MOV X0, #42; B .
+        A64::UserConfig config{&env};
+        config.hook_hint_instructions = hook;
+        A64::Jit jit{config};
+        jit.SetPC(0);
+        env.ticks_left = 3;
+        jit.Run();
+
+        REQUIRE(jit.GetRegister(0) == 42);
+        if (hook) {
+            REQUIRE(env.exceptions == std::vector{A64::Exception::Yield});
+        } else {
+            REQUIRE(env.exceptions.empty());
+        }
+    }
+}
 
 TEST_CASE("A64: ADD", "[a64]") {
     A64TestEnv env;
