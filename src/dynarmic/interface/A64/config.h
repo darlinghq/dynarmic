@@ -81,6 +81,13 @@ enum class InstructionCacheOperation {
     InvalidateAllToPoUInnerSharable
 };
 
+enum class AtomicCompareExchangeResult {
+    Exchanged,
+    Mismatch,
+    Abort,
+    Unsupported,
+};
+
 struct UserCallbacks {
     virtual ~UserCallbacks() = default;
 
@@ -111,6 +118,13 @@ struct UserCallbacks {
     virtual bool MemoryWriteExclusive32(VAddr /*vaddr*/, std::uint32_t /*value*/, std::uint32_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive128(VAddr /*vaddr*/, Vector /*value*/, Vector /*expected*/) { return false; }
+
+    // A little-endian compare-exchange of size bytes. On mismatch, return the
+    // observed value through expected. Report guest access faults before returning Abort.
+    virtual AtomicCompareExchangeResult MemoryAtomicCompareExchange(VAddr, std::size_t,
+                                                                     void*, const void*) {
+        return AtomicCompareExchangeResult::Unsupported;
+    }
 
     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
     // return the same value at any point in time for this vaddr. The JIT may use this information
