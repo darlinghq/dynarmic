@@ -805,6 +805,7 @@ private:
             topts.wall_clock_cntpct = conf.wall_clock_cntpct;
             topts.hook_hint_instructions = conf.hook_hint_instructions;
             topts.ptrauth_address_keys_disabled = conf.ptrauth_address_keys_disabled;
+            topts.ptrauth_address_layout = conf.ptrauth_address_layout;
             topts.memory_read_code = get_code;
             topts.fuse_svc_ret = conf.fuse_svc_ret;
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;

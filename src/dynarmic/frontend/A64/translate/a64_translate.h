@@ -9,6 +9,8 @@
 
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/interface/A64/config.h"
+
 namespace Dynarmic {
 
 namespace IR {
@@ -36,6 +38,7 @@ struct TranslationOptions {
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
     bool ptrauth_address_keys_disabled = false;
+    std::optional<PAuthAddressLayout> ptrauth_address_layout;
 
     /// x86Sim: optional reader so SVC can peek the next insn and fuse "svc; ret" thunks.
     MemoryReadCodeFuncType memory_read_code;

@@ -63,8 +63,8 @@ INST(SEVL,                   "SEVL",                                      "11010
 //INST(DGH,                    "DGH",                                       "11010101000000110010000011011111") // v8.6
 //INST(WFET,                   "WFET",                                      "110101010000001100010000000ddddd") // v8.7
 //INST(WFIT,                   "WFIT",                                      "110101010000001100010000001ddddd") // v8.7
-//INST(XPAC_1,                 "XPACD, XPACI, XPACLRI",                     "110110101100000101000D11111ddddd")
-//INST(XPAC_2,                 "XPACD, XPACI, XPACLRI",                     "11010101000000110010000011111111")
+INST(XPAC_1,                 "XPACD, XPACI, XPACLRI",                     "110110101100000101000D11111ddddd")
+INST(XPAC_2,                 "XPACLRI",                     "11010101000000110010000011111111")
 INST(PAuthAddress,           "PAC/AUT address (register)",                 "110110101100000100Z---nnnnnddddd")
 //INST(PACIA_2,                "PACIA, PACIA1716, PACIASP, PACIAZ, PACIZA", "1101010100000011001000-100-11111")
 //INST(PACIB_2,                "PACIB, PACIB1716, PACIBSP, PACIBZ, PACIZB", "1101010100000011001000-101-11111")

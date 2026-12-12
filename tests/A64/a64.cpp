@@ -130,6 +130,58 @@ TEST_CASE("A64: Disabled PAuth address keys", "[a64]") {
     }
 }
 
+TEST_CASE("A64: PAuth pointer stripping", "[a64]") {
+    constexpr u32 xpaci = 0xdac143e0;
+    constexpr u32 xpacd = 0xdac147e0;
+    constexpr u32 xpaclri = 0xd50320ff;
+    constexpr A64::PAuthAddressLayout darwin_layout{47, false, true};
+    constexpr A64::PAuthAddressLayout narrow_layout{39, true, false};
+    constexpr u64 lower_pointer = 0xab6a'1234'5678'9abc;
+    constexpr u64 upper_pointer = 0x5a92'1234'5678'9abc;
+
+    struct TestCase {
+        u32 opcode;
+        size_t reg;
+        u64 pointer;
+        std::optional<A64::PAuthAddressLayout> layout;
+        u64 expected;
+    };
+    constexpr TestCase cases[] = {
+        {xpaci, 0, lower_pointer, darwin_layout, 0x0000'1234'5678'9abc},
+        {xpaci, 0, upper_pointer, darwin_layout, 0xffff'9234'5678'9abc},
+        {xpacd, 0, lower_pointer, darwin_layout, 0xab00'1234'5678'9abc},
+        {xpacd, 0, upper_pointer, darwin_layout, 0x5aff'9234'5678'9abc},
+        {xpaclri, 30, upper_pointer, darwin_layout, 0xffff'9234'5678'9abc},
+        {xpaci, 0, 0xa502'f149'2345'6789, narrow_layout, 0xa500'0049'2345'6789},
+        {xpacd, 0, 0xa502'f149'2345'6789, narrow_layout, 0x0000'0049'2345'6789},
+        {xpaclri, 30, upper_pointer, std::nullopt, upper_pointer},
+    };
+
+    for (const TestCase& test : cases) {
+        for (const bool keys_disabled : {false, true}) {
+            CAPTURE(test.opcode, test.pointer, keys_disabled);
+            A64TestEnv env;
+            env.code_mem = {test.opcode};
+            A64::UserConfig config{&env};
+            config.ptrauth_address_keys_disabled = keys_disabled;
+            config.ptrauth_address_layout = test.layout;
+            A64::Jit jit{config};
+            jit.SetPC(0);
+            jit.SetRegister(test.reg, test.pointer);
+            jit.Step();
+            REQUIRE(jit.GetRegister(test.reg) == test.expected);
+            REQUIRE(jit.GetPC() == 4);
+        }
+    }
+
+    for (const u32 opcode : {xpaci, xpacd}) {
+        const auto read_code = [opcode](u64) -> std::optional<u32> { return opcode; };
+        const auto default_block = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, {});
+        const auto terminal = default_block.GetTerminal();
+        REQUIRE(boost::get<IR::Term::Interpret>(&terminal) != nullptr);
+    }
+}
+
 TEST_CASE("A64: ADD", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};
