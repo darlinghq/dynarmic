@@ -194,6 +194,12 @@ struct UserConfig {
     /// instruction is executed.
     bool hook_hint_instructions = false;
 
+    /// Model EL0 with PAuth address keys IA, IB, DA, and DB disabled. Address
+    /// signing and authentication leave the pointer unchanged in this mode.
+    /// This implements the address-key instructions only. PACGA and XPAC
+    /// require separate emulation regardless of the address-key enables.
+    bool ptrauth_address_keys_disabled = false;
+
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.
     std::uint32_t cntfrq_el0 = 600000000;

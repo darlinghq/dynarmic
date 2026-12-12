@@ -39,6 +39,16 @@ bool TranslatorVisitor::HINT([[maybe_unused]] Imm<4> CRm, [[maybe_unused]] Imm<3
     return true;
 }
 
+bool TranslatorVisitor::PAuthAddress(bool zero_modifier, Reg Rn, Reg /*Rd*/) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    if (zero_modifier && Rn != Reg::R31) {
+        return UnallocatedEncoding();
+    }
+    return true;
+}
+
 bool TranslatorVisitor::NOP() {
     return true;
 }

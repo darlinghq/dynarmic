@@ -35,6 +35,7 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+    bool ptrauth_address_keys_disabled = false;
 
     /// x86Sim: optional reader so SVC can peek the next insn and fuse "svc; ret" thunks.
     MemoryReadCodeFuncType memory_read_code;

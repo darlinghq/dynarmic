@@ -333,6 +333,7 @@ IR::Block A64AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
     topts.define_unpredictable_behaviour = conf.define_unpredictable_behaviour;
     topts.wall_clock_cntpct = conf.wall_clock_cntpct;
     topts.hook_hint_instructions = conf.hook_hint_instructions;
+    topts.ptrauth_address_keys_disabled = conf.ptrauth_address_keys_disabled;
     topts.memory_read_code = get_code;
     IR::Block ir_block = A64::Translate(A64::LocationDescriptor{descriptor}, get_code, topts);
 

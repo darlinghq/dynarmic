@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <boost/variant/get.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "./testenv.h"
 #include "dynarmic/common/fp/fpsr.h"
+#include "dynarmic/frontend/A64/a64_location_descriptor.h"
+#include "dynarmic/frontend/A64/translate/a64_translate.h"
+#include "dynarmic/ir/basic_block.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
 using namespace Dynarmic;
@@ -42,6 +46,87 @@ TEST_CASE("A64: Hint callback configuration", "[a64]") {
         } else {
             REQUIRE(env.exceptions.empty());
         }
+    }
+}
+
+TEST_CASE("A64: Disabled PAuth address keys", "[a64]") {
+    class PAuthTestEnv final : public A64TestEnv {
+    public:
+        std::optional<A64::Exception> exception;
+
+        void ExceptionRaised(u64 pc, A64::Exception reason) override {
+            REQUIRE(pc == 0);
+            exception = reason;
+        }
+    };
+
+    constexpr u64 address = 0x1000;
+    constexpr u64 instruction_target = 0x2000;
+    constexpr u64 data = 0x13371a2b3c4d5e6f;
+    struct TestCase {
+        const char* name;
+        u32 opcode;
+        u64 expected_x0 = address;
+        u64 expected_x1 = address;
+        u64 expected_lr = instruction_target;
+        u64 expected_pc = 4;
+        bool valid = true;
+    };
+    constexpr TestCase cases[] = {
+        {"PACIA", 0xdac10020},
+        {"PACIB", 0xdac10420},
+        {"PACDA", 0xdac10820},
+        {"PACDB", 0xdac10c20},
+        {"AUTIA", 0xdac11020},
+        {"AUTIB", 0xdac11420},
+        {"AUTDA", 0xdac11820},
+        {"AUTDB", 0xdac11c20},
+        {"PACIZA", 0xdac123e0},
+        {"AUTDZB", 0xdac13fe0},
+        {"PACIZA with a reserved modifier", 0xdac12020, address, address, instruction_target, 4, false},
+        {"BRAA", 0xd71f0841, address, address, instruction_target, instruction_target},
+        {"BRABZ", 0xd61f0c5f, address, address, instruction_target, instruction_target},
+        {"BRAAZ with a reserved modifier", 0xd61f0841, address, address, instruction_target, 4, false},
+        {"BLRAA using SP", 0xd73f085f, address, address, 4, instruction_target},
+        {"BLRABZ", 0xd63f0c5f, address, address, 4, instruction_target},
+        {"RETAA", 0xd65f0bff, address, address, instruction_target, instruction_target},
+        {"RETAB", 0xd65f0fff, address, address, instruction_target, instruction_target},
+        {"LDRAA with positive offset", 0xf8201420, data},
+        {"LDRAB with negative offset and writeback", 0xf8fffc20, data, address - 8},
+    };
+
+    for (const TestCase& test : cases) {
+        CAPTURE(test.name);
+        const auto read_code = [&](u64 pc) -> std::optional<u32> {
+            REQUIRE(pc == 0);
+            return test.opcode;
+        };
+        const auto default_block = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, {});
+        const auto default_terminal = default_block.GetTerminal();
+        REQUIRE(boost::get<IR::Term::Interpret>(&default_terminal) != nullptr);
+
+        PAuthTestEnv env;
+        env.code_mem = {test.opcode};
+        env.MemoryWrite64(address + 8, data);
+        env.MemoryWrite64(address - 8, data);
+        A64::UserConfig config{&env};
+        config.ptrauth_address_keys_disabled = true;
+        A64::Jit jit{config};
+        jit.SetPC(0);
+        jit.SetRegister(0, address);
+        jit.SetRegister(1, address);
+        jit.SetRegister(2, instruction_target);
+        jit.SetRegister(30, instruction_target);
+        jit.SetSP(address);
+        jit.Step();
+
+        const std::optional<A64::Exception> expected_exception =
+            test.valid ? std::nullopt : std::optional{A64::Exception::UnallocatedEncoding};
+        REQUIRE(env.exception == expected_exception);
+        REQUIRE(jit.GetRegister(0) == test.expected_x0);
+        REQUIRE(jit.GetRegister(1) == test.expected_x1);
+        REQUIRE(jit.GetRegister(30) == test.expected_lr);
+        REQUIRE(jit.GetPC() == test.expected_pc);
     }
 }
 
