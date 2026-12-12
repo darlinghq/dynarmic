@@ -277,7 +277,7 @@ INST(ASRV,                   "ASRV",                                      "z0011
 INST(RORV,                   "RORV",                                      "z0011010110mmmmm001011nnnnnddddd")
 INST(CRC32,                  "CRC32B, CRC32H, CRC32W, CRC32X",            "z0011010110mmmmm0100zznnnnnddddd")
 INST(CRC32C,                 "CRC32CB, CRC32CH, CRC32CW, CRC32CX",        "z0011010110mmmmm0101zznnnnnddddd")
-//INST(PACGA,                  "PACGA",                                     "10011010110mmmmm001100nnnnnddddd")
+INST(PACGA,                  "PACGA",                                     "10011010110mmmmm001100nnnnnddddd")
 //INST(SUBP,                   "SUBP",                                      "10011010110mmmmm000000nnnnnddddd") // ARMv8.5
 //INST(IRG,                    "IRG",                                       "10011010110mmmmm000100nnnnnddddd") // ARMv8.5
 //INST(GMI,                    "GMI",                                       "10011010110mmmmm000101nnnnnddddd") // ARMv8.5

@@ -210,6 +210,10 @@ struct UserConfig {
     /// enables. Supply a virtual address width of 1 through 55 bits.
     std::optional<PAuthAddressLayout> ptrauth_address_layout = std::nullopt;
 
+    /// PACGA's QARMA5 key, as the high 64 bits followed by the low 64 bits.
+    /// All threads of an emulated process should use the same key.
+    std::optional<std::array<std::uint64_t, 2>> ptrauth_generic_key = std::nullopt;
+
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.
     std::uint32_t cntfrq_el0 = 600000000;

@@ -9,6 +9,7 @@
 #include <oaknut/oaknut.hpp>
 
 #include "./testenv.h"
+#include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/common/fp/fpsr.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
@@ -180,6 +181,57 @@ TEST_CASE("A64: PAuth pointer stripping", "[a64]") {
         const auto terminal = default_block.GetTerminal();
         REQUIRE(boost::get<IR::Term::Interpret>(&terminal) != nullptr);
     }
+}
+
+TEST_CASE("A64: PACGA uses the generic QARMA5 key", "[a64]") {
+    // QARMA-64 five-round S-box 2 vector, also used by the QARMA64 reference.
+    constexpr u64 data = 0xfb623599'da6e8127;
+    constexpr u64 modifier = 0x477d469d'ec0b8762;
+    constexpr std::array<u64, 2> key{0x84be85ce'9804e94b, 0xec2802d4'e0a488e9};
+    REQUIRE(Common::Crypto::Qarma5(data, modifier, key[0], key[1]) == 0xc003b939'99b33765);
+
+    constexpr u32 pacga_register = 0x9ac23020;  // PACGA X0, X1, X2
+    constexpr u32 pacga_sp = 0x9adf3020;        // PACGA X0, X1, SP
+    constexpr u32 pacga_zero = 0x9ac233e0;      // PACGA X0, XZR, X2
+    struct TestCase {
+        u32 opcode;
+        u64 key_high;
+        u64 key_low;
+        u64 expected;
+    };
+    constexpr TestCase cases[] = {
+        {pacga_register, key[0], key[1], 0xc003b939'00000000},
+        {pacga_sp, key[0], key[1], 0xeed2b0e2'00000000},
+        {pacga_zero, key[0], key[1], 0xcdbc137c'00000000},
+        {pacga_register, key[0] + 1, key[1], 0x35d79a87'00000000},
+        {pacga_register, key[0], key[1] + 1, 0x96179477'00000000},
+    };
+
+    for (const TestCase& test : cases) {
+        for (const bool address_keys_disabled : {false, true}) {
+            CAPTURE(test.opcode, test.key_high, test.key_low, address_keys_disabled);
+            A64TestEnv env;
+            env.code_mem = {test.opcode};
+            A64::UserConfig config{&env};
+            config.ptrauth_address_keys_disabled = address_keys_disabled;
+            config.ptrauth_generic_key = std::array{test.key_high, test.key_low};
+            A64::Jit jit{config};
+            jit.SetPC(0);
+            jit.SetRegister(1, data);
+            jit.SetRegister(2, modifier);
+            jit.SetSP(modifier + 1);
+            jit.Step();
+            REQUIRE(jit.GetRegister(0) == test.expected);
+            REQUIRE(jit.GetPC() == 4);
+        }
+    }
+
+    const auto read_code = [pacga_register](u64) -> std::optional<u32> { return pacga_register; };
+    A64::TranslationOptions options;
+    options.ptrauth_address_keys_disabled = true;
+    const auto fallback = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, options);
+    const auto terminal = fallback.GetTerminal();
+    REQUIRE(boost::get<IR::Term::Interpret>(&terminal) != nullptr);
 }
 
 TEST_CASE("A64: ADD", "[a64]") {

@@ -39,6 +39,7 @@ struct TranslationOptions {
     bool hook_hint_instructions = true;
     bool ptrauth_address_keys_disabled = false;
     std::optional<PAuthAddressLayout> ptrauth_address_layout;
+    bool ptrauth_generic_key_present = false;
 
     /// x86Sim: optional reader so SVC can peek the next insn and fuse "svc; ret" thunks.
     MemoryReadCodeFuncType memory_read_code;

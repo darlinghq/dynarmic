@@ -39,6 +39,16 @@ bool TranslatorVisitor::HINT([[maybe_unused]] Imm<4> CRm, [[maybe_unused]] Imm<3
     return true;
 }
 
+bool TranslatorVisitor::PACGA(Reg Rm, Reg Rn, Reg Rd) {
+    if (!options.ptrauth_generic_key_present) {
+        return InterpretThisInstruction();
+    }
+    const IR::U64 data = X(64, Rn);
+    const IR::U64 modifier = Rm == Reg::SP ? IR::U64(SP(64)) : IR::U64(X(64, Rm));
+    X(64, Rd, ir.GenericAuthenticationCode(data, modifier));
+    return true;
+}
+
 bool TranslatorVisitor::XPAC_1(bool data, Reg Rd) {
     if (!options.ptrauth_address_layout) {
         return InterpretThisInstruction();
