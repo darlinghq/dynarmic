@@ -3025,6 +3025,7 @@ void A64EmitX64::EmitA64SetX(A64EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.FreePinned(*p);
         if (args[1].IsImmediate()) {
             code.mov(*p, args[1].GetImmediateU64());
+            ctx.reg_alloc.SetConstant(*p, args[1].GetImmediateU64());
         } else if (args[1].IsInXmm()) {
             code.movq(*p, ctx.reg_alloc.UseXmm(args[1]));
         } else {

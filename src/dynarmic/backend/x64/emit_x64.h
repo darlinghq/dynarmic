@@ -125,6 +125,8 @@ struct EmitContext {
     bool ComputedAtUse(const IR::Value& v) const {
         return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
     }
+    /// Whether the accesses of the block may have an address of several parts (the condition of FoldAddresses)
+    bool folds_addresses = false;
     struct Sum {
         Xbyak::Reg64 base;
         Xbyak::RegExp address;

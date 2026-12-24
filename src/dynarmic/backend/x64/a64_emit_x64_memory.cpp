@@ -150,6 +150,7 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     if (!FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access || conf.page_table) {
         return;
     }
+    ctx.folds_addresses = do_not_fastmem.empty();
     // Counts, per eligible Add64, its uses as such an address; it folds when that is all its uses
     std::vector<std::pair<const IR::Inst*, size_t>>& uses = fold_scratch;
     uses.clear();

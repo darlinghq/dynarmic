@@ -33,6 +33,7 @@ class RegAlloc;
 struct HostLocInfo {
 public:
     bool IsLocked() const;
+    bool IsScratch() const { return is_scratch; }
     bool IsEmpty() const;
     bool IsLastUse() const;
     bool HasLaterUses() const;
@@ -141,6 +142,11 @@ public:
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
     /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.
     std::optional<HostLoc> result_hint;
+    /// x86Sim: a register that holds a constant within 32 bits of value, locked for reading, and the displacement from it to
+    /// value. What was loaded for an instruction that only reads it, or written to a pinned guest register, stays known until
+    /// the register is written again: an adrp's page for the loads from it.
+    std::optional<std::pair<Xbyak::Reg64, s32>> UseNearConstant(u64 value);
+    void SetConstant(const Xbyak::Reg64& reg, u64 value) { constants[static_cast<size_t>(reg.getIdx())] = value; }
     /// ScratchGpr for the result of a single host instruction, which reads its operands before it writes: the hinted
     /// register even if it is one of them.
     Xbyak::Reg64 ResultGpr();
@@ -196,6 +202,12 @@ private:
     void DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst);
 
     HostLoc LoadImmediate(IR::Value imm, HostLoc host_loc);
+    std::array<std::optional<u64>, 16> constants;
+    void ForgetConstant(HostLoc loc) {
+        if (HostLocIsGPR(loc)) {
+            constants[static_cast<size_t>(loc)].reset();
+        }
+    }
     void Move(HostLoc to, HostLoc from);
     void CopyToScratch(size_t bit_width, HostLoc to, HostLoc from);
     void Exchange(HostLoc a, HostLoc b);

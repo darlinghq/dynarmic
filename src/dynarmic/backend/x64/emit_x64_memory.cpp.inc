@@ -140,9 +140,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
     }
 
-    const s32 disp = ctx.FoldedDisp(inst->GetArg(1));
     const auto sum = indexed ? std::optional{ctx.UseSum(inst->GetArg(1).GetInst())} : std::nullopt;
-    const Xbyak::Reg64 vaddr = sum ? sum->base : ctx.reg_alloc.UseGpr(args[1]);
+    const auto near = !ordered && ctx.folds_addresses && args[1].IsImmediate() ? ctx.reg_alloc.UseNearConstant(args[1].GetImmediateU64()) : std::nullopt;
+    const s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
+    const Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
@@ -244,9 +245,10 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
     }
 
-    s32 disp = ctx.FoldedDisp(inst->GetArg(1));
     auto sum = indexed ? std::optional{ctx.UseSum(inst->GetArg(1).GetInst())} : std::nullopt;
-    Xbyak::Reg64 vaddr = sum ? sum->base : ctx.reg_alloc.UseGpr(args[1]);
+    const auto near = !ordered && ctx.folds_addresses && args[1].IsImmediate() ? ctx.reg_alloc.UseNearConstant(args[1].GetImmediateU64()) : std::nullopt;
+    s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
+    Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
