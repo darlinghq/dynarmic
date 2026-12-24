@@ -52,12 +52,9 @@ void EmitX64::EmitPack2x64To1x128(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitLeastSignificantWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-
-    // TODO: DefineValue directly on Argument
-    const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
-    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
-    code.mov(result.cvt32(), source.cvt32());
-    ctx.reg_alloc.DefineValue(inst, result);
+    // x86Sim: the same register: whoever needs the upper half of a U32 to be zero sees to it (EmitContext::IsZeroExtended32),
+    // as for a W read of a pinned guest register
+    ctx.reg_alloc.DefineValue(inst, args[0]);
 }
 
 void EmitX64::EmitMostSignificantWord(EmitContext& ctx, IR::Inst* inst) {
