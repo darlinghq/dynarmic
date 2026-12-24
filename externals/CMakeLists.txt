@@ -27,6 +27,7 @@ endif()
 
 if (NOT TARGET Catch2::Catch2WithMain)
     if (DYNARMIC_TESTS)
+        set(CATCH_CONFIG_NO_POSIX_SIGNALS ON)  # x86Sim: some tests have faults for the translator's own handler
         add_subdirectory(catch EXCLUDE_FROM_ALL)
     endif()
 endif()
