@@ -187,7 +187,9 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 #        error "Unknown platform"
 #    endif
 
-    {
+    // Only a fault raised by an instruction (positive si_code) is a fastmem fault. The same signal sent by
+    // kill() or tgkill() while JIT code runs goes to the previous handler.
+    if (info->si_code > 0) {
         std::lock_guard<std::mutex> guard(sig_handler->code_block_infos_mutex);
 
         const auto iter = sig_handler->FindCodeBlockInfo(CTX_RIP);
@@ -202,7 +204,9 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         }
     }
 
-    fmt::print(stderr, "Unhandled {} at rip {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_RIP);
+    if (info->si_code > 0) {
+        fmt::print(stderr, "Unhandled {} at rip {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_RIP);
+    }
 
 #elif defined(MCL_ARCHITECTURE_ARM64)
 
@@ -248,7 +252,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 #        error "Unknown platform"
 #    endif
 
-    {
+    if (info->si_code > 0) {
         std::lock_guard<std::mutex> guard(sig_handler->code_block_infos_mutex);
 
         const auto iter = sig_handler->FindCodeBlockInfo(CTX_PC);
@@ -261,7 +265,9 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         }
     }
 
-    fmt::print(stderr, "Unhandled {} at pc {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_PC);
+    if (info->si_code > 0) {
+        fmt::print(stderr, "Unhandled {} at pc {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_PC);
+    }
 
 #elif defined(MCL_ARCHITECTURE_RISCV)
 
