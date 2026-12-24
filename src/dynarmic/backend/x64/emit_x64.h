@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -86,6 +87,20 @@ struct EmitContext {
             }
         }
         return std::nullopt;
+    }
+
+    // x86Sim: the compare of a ccmp that runs on a condition of the host flags only (A64EmitX64::FindUnreadFlags). Where it
+    // does not run, the flags are left as they are, or as one of these instructions sets them
+    struct ConditionalCompare {
+        enum class Otherwise : u8 { AsIs, Equal, Above, Below };
+        const IR::Inst* compare;
+        int cc;
+        Otherwise otherwise;
+    };
+    std::vector<ConditionalCompare> conditional_compares;
+    const ConditionalCompare* ConditionalCompareOf(const IR::Inst* i) const {
+        const auto it = std::find_if(conditional_compares.begin(), conditional_compares.end(), [i](const auto& c) { return c.compare == i; });
+        return it == conditional_compares.end() ? nullptr : &*it;
     }
 
     // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The

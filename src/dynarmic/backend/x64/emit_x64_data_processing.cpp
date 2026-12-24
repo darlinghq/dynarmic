@@ -1075,6 +1075,25 @@ void EmitX64::EmitAdd64(EmitContext& ctx, IR::Inst* inst) {
     EmitAdd(code, ctx, inst, 64);
 }
 
+static void EmitConditionalCompare(BlockOfCode& code, const EmitContext::ConditionalCompare& c, const Xbyak::Operand& a, const auto& b) {
+    using Otherwise = EmitContext::ConditionalCompare::Otherwise;
+    Xbyak::Label run, done;
+    if (c.otherwise == Otherwise::AsIs) {
+        code.JCC(c.cc ^ 1, done);
+    } else {
+        code.JCC(c.cc, run);
+        switch (c.otherwise) {
+        case Otherwise::Equal: code.cmp(rsp, rsp); break;
+        case Otherwise::Above: code.test(rsp, rsp); break;  // the stack is in the lower half: positive
+        default: code.cmp(rsp, -1); break;
+        }
+        code.jmp(done);
+        code.L(run);
+    }
+    code.cmp(a, b);
+    code.L(done);
+}
+
 static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
     const auto overflow_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetOverflowFromOp);
@@ -1105,7 +1124,16 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
 
     bool invert_output_carry = true;
 
-    if (is_cmp) {
+    if (const auto* conditional = ctx.ConditionalCompareOf(inst)) {
+        // every register first: what the allocator emits has to run on both paths
+        if (HasImm32(args[1], bitsize)) {
+            EmitConditionalCompare(code, *conditional, result, GetImm32(args[1], bitsize));
+        } else {
+            OpArg op_arg = ctx.reg_alloc.UseOpArg(args[1]);
+            op_arg.setBit(bitsize);
+            EmitConditionalCompare(code, *conditional, result, *op_arg);
+        }
+    } else if (is_cmp) {
         if (HasImm32(args[1], bitsize)) {
             const u32 op_arg = GetImm32(args[1], bitsize);
             code.cmp(result, op_arg);

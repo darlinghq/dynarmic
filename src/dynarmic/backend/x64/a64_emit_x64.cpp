@@ -277,6 +277,30 @@ std::string A64EmitX64::BlockCountHistogram() {
     return s;
 }
 
+// Instructions that only move values, or add with an lea: the host flags survive them (while RegAlloc::preserve_flags is set).
+static bool KeepsHostFlags(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::A64GetX:
+    case IR::Opcode::A64GetSP:
+    case IR::Opcode::A64GetS:
+    case IR::Opcode::A64GetD:
+    case IR::Opcode::A64GetQ:
+    case IR::Opcode::A64SetW:
+    case IR::Opcode::A64SetX:
+    case IR::Opcode::A64SetSP:
+    case IR::Opcode::Identity:
+    case IR::Opcode::LeastSignificantWord:
+    case IR::Opcode::ZeroExtendWordToLong:
+        return true;
+    case IR::Opcode::Add32:
+    case IR::Opcode::Add64:
+        return !inst.HasAssociatedPseudoOperation() && inst.GetArg(2).IsImmediate() && !inst.GetArg(2).GetU1();
+    default:
+        return false;
+    }
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -393,11 +417,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         // immediates with mov meanwhile (RegAlloc::preserve_flags).
         const bool flags_before = host_flags_hold_nzcv;
         const bool select = op == IR::Opcode::ConditionalSelect32 || op == IR::Opcode::ConditionalSelect64 || op == IR::Opcode::ConditionalSelectNZCV;
-        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0
-                                        : (op == IR::Opcode::A64GetW || op == IR::Opcode::A64GetX || op == IR::Opcode::A64GetSP ||
-                                           op == IR::Opcode::A64GetS || op == IR::Opcode::A64GetD || op == IR::Opcode::A64GetQ ||
-                                           op == IR::Opcode::A64SetW || op == IR::Opcode::A64SetX || op == IR::Opcode::A64SetSP ||
-                                           op == IR::Opcode::Identity);
+        const bool conditional_compare = ctx.ConditionalCompareOf(inst) != nullptr;
+        ASSERT(!conditional_compare || flags_before);
+        const bool keeps_flags = select ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) >= 0 : (KeepsHostFlags(*inst) || conditional_compare);
         host_flags_hold_nzcv = flags_before && (op == IR::Opcode::A64SideExitIf || select || keeps_flags);
         ctx.reg_alloc.preserve_flags = flags_before && keeps_flags;
         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit (TestBit: CF)
@@ -3641,6 +3663,47 @@ bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u6
     return false;
 }
 
+static bool CondHolds(IR::Cond cond, u32 nzcv) {
+    const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+    const auto base = [&] {
+        switch (static_cast<IR::Cond>(static_cast<int>(cond) & ~1)) {
+        case IR::Cond::EQ: return z;
+        case IR::Cond::CS: return c;
+        case IR::Cond::MI: return n;
+        case IR::Cond::VS: return v;
+        case IR::Cond::HI: return c && !z;
+        case IR::Cond::GE: return n == v;
+        default: return !z && n == v;
+        }
+    }();
+    return base != static_cast<bool>(static_cast<int>(cond) & 1);
+}
+
+// What a ccmp whose compare does not run has to do to the host flags, on which `cc` failed then, for its readers `conds` to see
+// `nzcv`. As its compare sets them (HostFlags::Sub).
+static std::optional<EmitContext::ConditionalCompare::Otherwise> OtherwiseFor(int cc, const std::vector<std::pair<IR::Cond, int>>& conds, u32 nzcv) {
+    using Otherwise = EmitContext::ConditionalCompare::Otherwise;
+    const auto holds = [](int cc, u32 zcso) {
+        const bool z = zcso & 8, c = zcso & 4, s = zcso & 2, o = zcso & 1;
+        const bool base[] = {o, c, z, c || z, s, false, s != o, z || s != o};
+        return base[cc >> 1] != static_cast<bool>(cc & 1);
+    };
+    const auto answers = [&](u32 zcso) { return std::all_of(conds.begin(), conds.end(), [&](const auto& r) { return holds(r.second, zcso) == CondHolds(r.first, nzcv); }); };
+    bool as_is = true;
+    for (u32 zcso = 0; zcso < 16; zcso++) {
+        as_is &= holds(cc, zcso) || answers(zcso);
+    }
+    if (as_is) {
+        return Otherwise::AsIs;
+    }
+    for (const auto& [zcso, otherwise] : {std::pair{8u, Otherwise::Equal}, {0u, Otherwise::Above}, {4u, Otherwise::Below}}) {
+        if (answers(zcso)) {
+            return otherwise;
+        }
+    }
+    return std::nullopt;
+}
+
 void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
     std::vector<IR::Inst*> insts;
     std::optional<u64> return_pc;
@@ -3660,45 +3723,86 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
         return false;
     };
     std::optional<bool> unread_after;
+
+    // What sets NZCV: insts[set] does, from insts[first] on. A ccmp: its compare, and NZCV selected on the flags before it.
+    struct Setter {
+        size_t first, set;
+        const IR::Inst* from;
+        HostFlags kind = HostFlags::Arm;
+        bool fp = false, ccmp = false, denied = false, flags_only = false;
+        IR::Cond cond = IR::Cond::AL;
+        u32 nzcv = 0;
+        EmitContext::ConditionalCompare::Otherwise otherwise{};
+    };
+    std::vector<Setter> setters;
+    const auto subtracts = [](const IR::Inst* op) {
+        return (op->GetOpcode() == IR::Opcode::Sub32 || op->GetOpcode() == IR::Opcode::Sub64) && op->GetArg(2).IsImmediate() && op->GetArg(2).GetU1() && !op->GetArg(0).IsImmediate();
+    };
     for (size_t n = 1; n < insts.size(); n++) {
         const IR::Inst* set = insts[n];
         const IR::Inst* from = insts[n - 1];
         if (set->GetOpcode() != IR::Opcode::A64SetNZCV || set->GetArg(0).IsImmediate() || set->GetArg(0).GetInst() != from || from->UseCount() != 1) {
             continue;
         }
-        bool fp = false;
-        HostFlags kind = HostFlags::Arm;
+        Setter s{n - 1, n, from};
         switch (from->GetOpcode()) {
         case IR::Opcode::FPCompare32:
         case IR::Opcode::FPCompare64:
-            fp = true;
+            s.fp = true;
             break;
         case IR::Opcode::GetNZCVFromOp: {
             if (from->GetArg(0).IsImmediate()) {
                 continue;
             }
             const IR::Inst* op = from->GetArg(0).GetInst();
-            const auto carry_is = [&](bool c) { return op->GetArg(2).IsImmediate() && op->GetArg(2).GetU1() == c; };
             if (op->GetOpcode() == IR::Opcode::Sub32 || op->GetOpcode() == IR::Opcode::Sub64) {
-                if (n < 2 || insts[n - 2] != op || !carry_is(true) || op->GetArg(0).IsImmediate()) {
+                if (n < 2 || insts[n - 2] != op || !subtracts(op)) {
                     continue;
                 }
-                kind = HostFlags::Sub;
+                s.kind = HostFlags::Sub;
+                s.first = n - 2;
             } else if (op->GetOpcode() == IR::Opcode::Add32 || op->GetOpcode() == IR::Opcode::Add64) {
-                if (n < 2 || insts[n - 2] != op || !carry_is(false) || op->GetArg(0).IsImmediate()) {
+                if (n < 2 || insts[n - 2] != op || !op->GetArg(2).IsImmediate() || op->GetArg(2).GetU1() || op->GetArg(0).IsImmediate()) {
                     continue;
                 }
+                s.first = n - 2;
             }
+            break;
+        }
+        case IR::Opcode::ConditionalSelectNZCV: {
+            if (n < 4 || insts[n - 4]->UseCount() != 1 || !subtracts(insts[n - 4]) || insts[n - 3]->GetOpcode() != IR::Opcode::GetNZCVFromOp || insts[n - 3]->UseCount() != 1 ||
+                insts[n - 3]->GetArg(0).IsImmediate() || insts[n - 3]->GetArg(0).GetInst() != insts[n - 4] || from->GetArg(1).IsImmediate() || from->GetArg(1).GetInst() != insts[n - 3] ||
+                insts[n - 2]->GetOpcode() != IR::Opcode::NZCVFromPackedFlags || !insts[n - 2]->GetArg(0).IsImmediate() || insts[n - 2]->UseCount() != 1 || from->GetArg(2).IsImmediate() ||
+                from->GetArg(2).GetInst() != insts[n - 2]) {
+                continue;
+            }
+            s.kind = HostFlags::Sub;
+            s.ccmp = true;
+            s.first = n - 4;
+            s.cond = from->GetArg(0).GetCond();
+            s.nzcv = insts[n - 2]->GetArg(0).GetU32() >> 28;
             break;
         }
         default:
             continue;
         }
+        setters.push_back(s);
+    }
 
+    // The last one first: whether a ccmp's compare runs on the host flags decides if the setter before it has to store them. If
+    // those are not there for it after all, it is translated as before, and all are looked at again.
+    for (size_t k = setters.size(); k-- > 0;) {
+        Setter& s = setters[k];
         // The reads that find the host flags still there; any other makes the guest's flags needed.
         std::vector<IR::Cond> conds;
-        bool held = true, needed = false, over = false;
-        for (size_t m = n + 1; m < insts.size() && !needed && !over; m++) {
+        bool held = true, needed = false, over = false, feeds_ccmp = false;
+        for (size_t m = s.set + 1; m < insts.size() && !needed && !over; m++) {
+            if (k + 1 < setters.size() && m == setters[k + 1].first && setters[k + 1].ccmp && setters[k + 1].flags_only) {
+                needed = !held;
+                conds.push_back(setters[k + 1].cond);
+                over = feeds_ccmp = true;
+                break;
+            }
             switch (insts[m]->GetOpcode()) {
             case IR::Opcode::A64SetNZCV:
             case IR::Opcode::A64SetNZCVRaw:
@@ -3719,17 +3823,6 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 needed = !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}}.PC(), FlagsPath::Branched);
                 held = false;
                 break;
-            case IR::Opcode::A64GetW:
-            case IR::Opcode::A64GetX:
-            case IR::Opcode::A64GetSP:
-            case IR::Opcode::A64GetS:
-            case IR::Opcode::A64GetD:
-            case IR::Opcode::A64GetQ:
-            case IR::Opcode::A64SetW:
-            case IR::Opcode::A64SetX:
-            case IR::Opcode::A64SetSP:
-            case IR::Opcode::Identity:
-                break;
             case IR::Opcode::A64GetCFlag:
             case IR::Opcode::A64GetNZCVRaw:
             case IR::Opcode::A64CallSupervisor:
@@ -3740,7 +3833,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 needed = true;
                 break;
             default:
-                held = false;
+                held = held && KeepsHostFlags(*insts[m]);
                 break;
             }
         }
@@ -3756,18 +3849,52 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 needed = !*unread_after;
             }
         }
-        if (needed) {
+        const auto covers = [&](HostFlags kind) { return std::all_of(conds.begin(), conds.end(), [&](IR::Cond c) { return HostCC(c, kind) >= 0; }); };
+        if (s.fp) {
+            s.kind = covers(HostFlags::FpAB) ? HostFlags::FpAB : HostFlags::FpBA;
+        }
+        s.flags_only = !s.denied && !needed && covers(s.kind);
+        if (s.ccmp && s.flags_only) {
+            s.flags_only = false;
+            if (k > 0 && !setters[k - 1].fp && !setters[k - 1].denied) {
+                const HostFlags before = setters[k - 1].kind;
+                std::vector<std::pair<IR::Cond, int>> reads;
+                for (const IR::Cond c : conds) {
+                    reads.emplace_back(c, HostCC(c, s.kind));
+                }
+                const int cc = HostCC(s.cond, before);
+                if (const auto otherwise = cc >= 0 ? OtherwiseFor(cc, reads, s.nzcv) : std::nullopt) {
+                    s.otherwise = *otherwise;
+                    s.flags_only = true;
+                }
+            }
+        }
+        if (k + 1 < setters.size() && setters[k + 1].ccmp && setters[k + 1].flags_only && !(s.flags_only && feeds_ccmp)) {
+            setters[k + 1].denied = true;
+            for (Setter& again : setters) {
+                again.flags_only = false;
+            }
+            k = setters.size();
+        }
+    }
+
+    for (size_t k = 0; k < setters.size(); k++) {
+        const Setter& s = setters[k];
+        if (!s.flags_only) {
             continue;
         }
-        const auto covers = [&](HostFlags k) { return std::all_of(conds.begin(), conds.end(), [&](IR::Cond c) { return HostCC(c, k) >= 0; }); };
-        if (fp) {
-            kind = covers(HostFlags::FpAB) ? HostFlags::FpAB : HostFlags::FpBA;
+        const IR::Inst* from = s.from;
+        if (s.ccmp) {
+            ctx.conditional_compares.push_back({insts[s.first], HostCC(s.cond, setters[k - 1].kind), s.otherwise});
+            from = insts[s.first + 1];
+            insts[s.set]->SetArg(0, IR::Value{insts[s.first + 1]});
+            for (const size_t gone : {s.set - 1, s.set - 2}) {
+                insts[gone]->Invalidate();
+                ctx.block.Instructions().erase(insts[gone]);
+            }
         }
-        if (!covers(kind)) {
-            continue;
-        }
-        ctx.flags_only.emplace_back(from, kind);
-        ctx.flags_only.emplace_back(set, kind);
+        ctx.flags_only.emplace_back(from, s.kind);
+        ctx.flags_only.emplace_back(insts[s.set], s.kind);
     }
 }
 
