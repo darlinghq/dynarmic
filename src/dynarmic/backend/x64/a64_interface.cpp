@@ -123,6 +123,29 @@ struct Jit::SharedCode final {
 
     static CodePtr LookupBlockThunk(void*);
 
+    void InvalidateRange(u64 start_address, size_t length) {
+        const auto end_address = static_cast<u64>(start_address + length - 1);
+        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
+        std::unique_lock lock{mutex()};
+        // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
+        // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
+        // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
+        // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
+        if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
+            ++invalidate_gen;
+        }
+    }
+
+    // Every Jit on this cache is outside it (the caller's guarantee): no thread executes the code or returns into it.
+    void Reset() {
+        std::unique_lock lock{mutex()};
+        // Every Jit drops its RSB and its lookup cache on its next run, and FastDispatchProbe sees an empty table.
+        ++invalidate_gen;
+        emitter.ClearCache();
+        interp_stub.store(nullptr, std::memory_order_relaxed);
+        block_of_code.ClearCache();
+    }
+
     const UserConfig conf;
     BlockOfCode block_of_code;
     A64EmitX64 emitter;
@@ -199,6 +222,19 @@ void Jit::LockShared(SharedCode& shared) {
 
 void Jit::UnlockShared(SharedCode& shared) {
     shared.mutex().unlock();
+}
+
+void Jit::InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length) {
+    shared.InvalidateRange(start_address, length);
+}
+
+std::size_t Jit::SpaceRemaining(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.block_of_code.SpaceRemaining();
+}
+
+void Jit::ResetCode(SharedCode& shared) {
+    shared.Reset();
 }
 
 std::string Jit::GetMemoryReport(SharedCode& shared) {
@@ -371,19 +407,12 @@ public:
     }
 
     void InvalidateCacheRange(u64 start_address, size_t length) {
-        const auto end_address = static_cast<u64>(start_address + length - 1);
-        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
         if (conf.shared_translations) {
-            std::unique_lock lock{shared->mutex()};
-            // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
-            // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
-            // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
-            // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
-            if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
-                ++shared->invalidate_gen;
-            }
+            shared->InvalidateRange(start_address, length);
             return;
         }
+        const auto end_address = static_cast<u64>(start_address + length - 1);
+        const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
         std::unique_lock lock{invalidation_mutex};
         invalid_cache_ranges.add(range);
         HaltExecution(HaltReason::CacheInvalidation);
@@ -883,6 +912,10 @@ private:
             shared->stats.code_bytes += block_of_code.getCurr<const u8*>() - start_code;
             shared->stats.translate_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + t1.tv_nsec - t0.tv_nsec;
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
+            if (conf.shared_translations && conf.code_cache_low_water && block_of_code.SpaceRemaining() < conf.code_cache_low_water) {
+                // The embedder resets the cache once every Jit on it has stopped (Jit::ResetCode).
+                HaltExecution(conf.code_cache_low_halt);
+            }
             return entrypoint;
         }
     }

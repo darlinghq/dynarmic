@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 
+#include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/interface/optimization_flags.h"
 
 namespace Dynarmic {
@@ -349,6 +350,12 @@ struct UserConfig {
     /// Jit's state, the fast dispatch table and block links are updated with atomic stores, and code is never freed
     /// while the process runs (invalidation only unlinks blocks). callbacks must not depend on which Jit runs.
     bool shared_translations = false;
+
+    /// With shared_translations: when a translation leaves less than this many bytes of the code cache free, the Jit
+    /// that made it halts with code_cache_low_halt, so that the embedder can stop every Jit on the cache and call
+    /// Jit::ResetCode before the cache is full. 0: never.
+    std::size_t code_cache_low_water = 0;
+    HaltReason code_cache_low_halt = HaltReason::UserDefined8;
 
     /// x86Sim: an "svc; ret" thunk block skips PushRSB and ends in FastDispatchHint (not PopRSBHint, which is
     /// ReturnFromRunCode with RSB off), so the ret block runs without leaving Run(). Frontend only.

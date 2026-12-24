@@ -126,7 +126,15 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
             return *restart;
         }
         OnFastmemFault(rip_);
-        return FastmemCallback(rip_);
+        // A site that is retranslated to use the callbacks unlinks its block. Other threads may still reach the old
+        // block through their return stack buffers and lookup caches, faulting at the site every time: a new
+        // generation makes them drop those.
+        const bool retranslates = shared_invalidate_gen && fastmem_recompile_markers.count(rip_) != 0;
+        const FakeCall result = FastmemCallback(rip_);
+        if (retranslates) {
+            ++*shared_invalidate_gen;
+        }
+        return result;
     });
 }
 
@@ -2041,6 +2049,7 @@ std::string A64EmitX64::MemoryReport() const {
 
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
+    fault_sites.clear();  // keyed by host address: new code may reuse the addresses
     block_ranges.ClearCache();
     ClearFastDispatchTable();
     fastmem_patch_info.clear();
@@ -2259,6 +2268,11 @@ void A64EmitX64::GenTerminalHandlers() {
             code.pextrq(rax, xmm0, 1);
             code.jmp(rax);
             code.L(shared_miss);
+            // Forward links to untranslated code come here without a halt check: stop before translating, so a
+            // thread running into new code still sees HaltExecution (a full cache's low water halt among them). The
+            // guest PC is already in the JIT state.
+            code.cmp(dword[r15 + JSO(halt_reason)], 0);
+            code.jne(code.GetForceReturnFromRunCodeAddress());
             if (!GetBlockFillsFastDispatch()) {
                 code.push(rdx);  // Perf 14: rdx (the entry) is caller-saved; rbp is a pinned guest register
                 code.sub(rsp, 8);

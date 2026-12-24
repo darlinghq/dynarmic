@@ -53,6 +53,16 @@ public:
     /// another thread translated would wait for it forever.
     static void LockShared(SharedCode& shared);
     static void UnlockShared(SharedCode& shared);
+    /// Invalidates the translations of guest code in [start_address, start_address + length) for every Jit on the
+    /// shared cache, like InvalidateCacheRange on one of them. The blocks are unlinked at once; a Jit executing one
+    /// finishes it.
+    static void InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length);
+    /// Bytes of the shared code cache not yet used.
+    static std::size_t SpaceRemaining(SharedCode& shared);
+    /// Drops every translation of the shared cache and emits new code from the start of the cache again. Shared code
+    /// is otherwise never freed (see UserConfig::code_cache_low_water). The caller guarantees that no Jit on the
+    /// shared cache runs, or is inside a callback, until this returns.
+    static void ResetCode(SharedCode& shared);
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
     /// with a guest PC in [lo, hi) (training feedback from processes that run on the AOT image).
     static std::vector<std::uint64_t> GetDynamicDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
