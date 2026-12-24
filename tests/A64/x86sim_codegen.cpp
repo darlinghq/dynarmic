@@ -64,7 +64,11 @@ struct Env final : A64::UserCallbacks {
         done = true;
         jit->HaltExecution();
     }
-    void ExceptionRaised(u64, A64::Exception) override { FAIL("exception"); }
+    void ExceptionRaised(u64 pc, A64::Exception exception) override {  // goes on after a brk, as a handler of SIGTRAP may
+        REQUIRE(exception == A64::Exception::Breakpoint);
+        jit->SetPC(pc + 4);
+        jit->HaltExecution();
+    }
     void AddTicks(u64) override {}
     u64 GetTicksRemaining() override { return ~u64(0); }
     u64 GetCNTPCT() override { return 0; }
@@ -283,6 +287,44 @@ TEST_CASE("x86Sim: flags that a call leaves alone, and that a function returns",
         CHECK(phone.jit->GetRegister(2) == (x0 < 3));
         CHECK(phone.jit->GetRegister(3) == 1);
         CHECK(phone.jit->GetRegister(4) == (x0 == 2));
+    }
+}
+
+TEST_CASE("x86Sim: flags that a function returns after it branched on them, and those after a debug trap", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {
+        0x94000004,  // bl f
+        0x9A9F17E2,  // cset x2, eq
+        kCmpX5X5, kSvc,
+        0xEB01001F,  // f: cmp x0, x1
+        0x54000041,  // b.ne +8
+        0xEB04007F,  // cmp x3, x4
+        0xD65F03C0,  // ret
+        0xEB01001F,  // cmp x0, x1
+        0x54000060,  // b.eq +12
+        0xD43E0000,  // brk #0xf000
+        0x9A9F27E2,  // cset x2, lo
+        kCmpX5X5, kSvc,
+    };
+    phone.Start();
+    for (const u32 before : {0u, 0x40000000u, 0x20000000u}) {
+        for (u64 x0 = 1; x0 < 4; x0++) {
+            for (u64 x3 = 6; x3 < 8; x3++) {
+                CAPTURE(before, x0, x3);
+                const auto run = [&](u64 pc) {
+                    phone.jit->SetRegister(0, x0);
+                    phone.jit->SetRegister(1, 2);
+                    phone.jit->SetRegister(2, 9);
+                    phone.jit->SetRegister(3, x3);
+                    phone.jit->SetRegister(4, 7);
+                    phone.jit->SetPstate(before);
+                    phone.Run(pc);
+                    return phone.jit->GetRegister(2);
+                };
+                CHECK(run(kCode) == (x0 == 2 && x3 == 7));
+                CHECK(run(kCode + 8 * 4) == (x0 == 2 ? 9 : x0 < 2));
+            }
+        }
     }
 }
 

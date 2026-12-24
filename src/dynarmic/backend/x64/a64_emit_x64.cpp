@@ -3552,6 +3552,19 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
     }
 }
 
+// Whether an instruction that leaves the flags alone does something for the function's caller: it computes x0 or v0, or stores.
+// Not from or to the stack: that may save a register, or give it back.
+static bool WorksForCaller(u32 i) {
+    const bool on_stack = (i >> 5 & 31) == 31;
+    if ((i & 0x3A40'0000) == 0x2800'0000 || (i & 0x3AC0'0000) == 0x3800'0000) {  // stp; str and stur
+        return !on_stack;
+    }
+    if ((i & 0x3A40'0000) == 0x3840'0000) {  // ldr, ldur of one register (not str q, prfm)
+        return (i & 31) == 0 && !on_stack;
+    }
+    return (i & 31) == 0 && ((i & 0x1C00'0000) == 0x1000'0000 || (i & 0x0E00'0000) == 0x0A00'0000 || (i & 0x0E00'0000) == 0x0E00'0000);
+}
+
 // x86Sim: guest flags. A compare is nearly always read by the branch or select right after it and then overwritten, but the
 // block that ends in the branch can't see that: it stored NZCV (cmc, lahf, seto, mov) for its successors. This looks ahead in
 // the guest code: where no path reads NZCV before it writes it, the compare leaves the host flags only.
@@ -3576,15 +3589,15 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
             return done(true);
         }
         // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
-        // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel. They are
-        // called directly, never restore a frame and are one straight line: no function in iOS 27.2's dyld cache returns
-        // flags to a caller that reads them with a conditional branch between the compare and its ret.
+        // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
+        // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
+        // frame. The outlined pieces are one straight line, and a stub that answers in the flags does so last.
         if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
             if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
                 flags_returned = true;
                 return done(true);
             }
-            return (frame_restored || path == FlagsPath::Branched) && conf.flags_undefined_across_calls && done(true);
+            return (frame_restored || path == FlagsPath::Worked) && conf.flags_undefined_across_calls && done(true);
         }
         if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
             const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
@@ -3619,7 +3632,7 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
             }
             continue;
         }
-        if ((i & 0xFFE0'001F) == 0xD420'0000) {  // brk: the program ends here
+        if (i == 0xD420'0020) {  // brk #1, the compiler's trap: the program ends here. It goes on after others (a debug trap)
             return done(true);
         }
         const bool neutral_hint = (i & 0xFFFF'F01F) == 0xD503'201F || (i & 0xFFFF'F01F) == 0xD503'301F;  // nop, bti, pac*; barriers
@@ -3629,6 +3642,9 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
         if ((i & 0x1E00'0000) == 0 || (i & 0x1FE0'0000) == 0x1A00'0000 || (i & 0x1FE0'0000) == 0x1A40'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 ||
             (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0x3B20'0C00) == 0x1900'0400) {
             return false;  // reserved / SVE / SME, adc/sbc/rmif/setf, ccmp, csel, fcsel, fccmp, cpy/set
+        }
+        if (path == FlagsPath::Branched && WorksForCaller(i)) {
+            path = FlagsPath::Worked;
         }
     }
     return false;

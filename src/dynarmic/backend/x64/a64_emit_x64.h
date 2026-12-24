@@ -286,10 +286,11 @@ protected:
     void FindUnreadFlags(A64EmitContext& ctx);
     bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched = false);
     bool FlagsReadAt(u64 pc);
-    // What a ret says about flags that were set before it: nothing by itself. Those of a function that restores a frame or
-    // branched on a condition since are of no use to its caller (see FlagsUnreadAt). Called: set before the call of the
-    // function; its ret says so (flags_returned), as the code after the call decides then
-    enum class FlagsPath { Straight, Branched, Called };
+    // What a ret says about flags that were set before it: nothing by itself. Those of a function that restores a frame, or
+    // that branched on a condition since and then did something for its caller (Worked), are of no use to the caller (see
+    // FlagsUnreadAt). Called: set before the call of the function; its ret says so (flags_returned), as the code after the
+    // call decides then
+    enum class FlagsPath { Straight, Branched, Worked, Called };
     bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
     bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
     bool flags_returned = false;
