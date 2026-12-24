@@ -118,6 +118,19 @@ struct EmitContext {
         }
         return 0;
     }
+    // x86Sim: values that emit nothing where they stand, because the one instruction that uses them computes them: a shift by 1
+    // to 3 for an lea or an address (a + b * 8), and the Add64(base, index) that is the address of a plain fastmem access
+    // (A64EmitX64::FoldAddresses)
+    std::vector<const IR::Inst*> computed_at_use;
+    bool ComputedAtUse(const IR::Value& v) const {
+        return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
+    }
+    struct Sum {
+        Xbyak::Reg64 base;
+        Xbyak::RegExp address;
+    };
+    /// The operands of an Add of two values, for the instruction being emitted
+    Sum UseSum(IR::Inst* add);
     // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
     // and moves keep all 64 bits). A read of a pinned guest register is that register itself, upper half and all.
     std::uint32_t pinned_guest_regs = 0;

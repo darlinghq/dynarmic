@@ -206,7 +206,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
                 auto& address = mctx.gregs[kGreg[fc.address_reg]];
                 CTX_RSP -= sizeof(u64);
                 *mcl::bit_cast<s64*>(CTX_RSP) = address;
-                address = mctx.gregs[kGreg[fc.base_reg]] + fc.disp;
+                address = mctx.gregs[kGreg[fc.base_reg]] + (fc.index_reg >= 0 ? mctx.gregs[kGreg[fc.index_reg]] * fc.scale : 0) + fc.disp;
                 CTX_RSP -= sizeof(u64);
                 *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
                 fc.ret_rip = fc.fixup_rip;

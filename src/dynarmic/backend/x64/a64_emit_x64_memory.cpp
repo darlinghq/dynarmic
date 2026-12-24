@@ -123,12 +123,31 @@ void A64EmitX64::GenMemory128Accessors() {
 // fastmem load or store becomes [base + imm] in each access: LDR/STR/LDUR/LDP/STP with an offset were an lea (or a
 // mov + add) into another register before the access. Only with unchecked fastmem (no inline range check on the
 // address) outside checked blocks. A fault of such an access is fixed up by FoldedFaultAdjust / GenFoldedFixups.
+// An Add64(base, index) with one use, as such an address, is computed by the access: [base + index], or [base + index * 8] for a
+// shifted index. A shift by 1 to 3 is part of the lea of any other Add too.
 // X86SIM_A64_FOLD=0: off.
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     ctx.folded_adds.clear();
+    ctx.computed_at_use.clear();
     static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_FOLD"); return !e || std::atoi(e) != 0; }();
-    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access ||
-        conf.page_table) {
+    if (!enabled) {
+        return;
+    }
+    const auto adds_only = [](const IR::Inst* add) {
+        return !add->GetArg(0).IsImmediate() && add->GetArg(2).IsImmediate() && !add->GetArg(2).GetU1() && !add->HasAssociatedPseudoOperation();
+    };
+    for (auto& inst : ctx.block) {
+        const auto shifts = inst.GetOpcode() == IR::Opcode::Add64 ? IR::Opcode::LogicalShiftLeft64 : IR::Opcode::LogicalShiftLeft32;
+        if ((inst.GetOpcode() != IR::Opcode::Add64 && inst.GetOpcode() != IR::Opcode::Add32) || !adds_only(&inst) || inst.GetArg(1).IsImmediate()) {
+            continue;
+        }
+        const IR::Inst* const shift = inst.GetArg(1).GetInst();
+        if (shift->GetOpcode() == shifts && shift->UseCount() == 1 && !shift->GetArg(0).IsImmediate() && shift->GetArg(1).IsImmediate() &&
+            shift->GetArg(1).GetU8() >= 1 && shift->GetArg(1).GetU8() <= 3) {
+            ctx.computed_at_use.push_back(shift);
+        }
+    }
+    if (!FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access || conf.page_table) {
         return;
     }
     // Counts, per eligible Add64, its uses as such an address; it folds when that is all its uses
@@ -159,8 +178,13 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
             continue;
         }
         const IR::Inst* add = addr.GetInst();
-        if (add->GetOpcode() != IR::Opcode::Add64 || add->GetArg(0).IsImmediate() || !add->GetArg(1).IsImmediate() ||
-            !add->GetArg(2).IsImmediate() || add->GetArg(2).GetU1() || add->HasAssociatedPseudoOperation()) {
+        if (add->GetOpcode() != IR::Opcode::Add64 || !adds_only(add)) {
+            continue;
+        }
+        if (!add->GetArg(1).IsImmediate()) {
+            if (add->UseCount() == 1) {
+                ctx.computed_at_use.push_back(add);
+            }
             continue;
         }
         const s64 d = static_cast<s64>(add->GetArg(1).GetImmediateAsU64());
@@ -189,6 +213,9 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
 // x86Sim: see FoldedFaultAdjust. Entered by the fallback's ret with [rsp] = the access's resume rip and
 // [rsp + 8] = what the register held that the fault handler put the address in.
 void A64EmitX64::GenFoldedFixups() {
+    if (!FastmemUnchecked(conf)) {
+        return;
+    }
     for (int i = 0; i < 16; i++) {
         if (i == 4 || i == 15) {  // rsp, r15 (the JitState) never hold an address
             continue;

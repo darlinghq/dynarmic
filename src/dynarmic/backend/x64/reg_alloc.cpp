@@ -273,12 +273,12 @@ RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vecto
         , hostloc_info(NonSpillHostLocCount + SpillCount)
         , code(code) {}
 
-RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
+RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
     for (size_t i = 0; i < inst->NumArgs(); i++) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+        if (i != without && !arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
             const auto loc = ValueLocation(arg.GetInst());
             ASSERT_MSG(loc, "argument must already been defined");
             LocInfo(*loc).AddArgReference();

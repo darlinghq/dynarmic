@@ -113,7 +113,8 @@ public:
 
     explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<HostLoc> pinned = {});
 
-    ArgumentInfo GetArgumentInfo(IR::Inst* inst);
+    /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
+    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
     void RegisterPseudoOperation(IR::Inst* inst);
     bool IsValueLive(IR::Inst* inst) const;
 

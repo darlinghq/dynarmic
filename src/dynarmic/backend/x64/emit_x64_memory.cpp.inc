@@ -55,7 +55,8 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
 // x86Sim: a folded access ([base + disp], EmitContext::folded_adds) faulted: its fallback reads the address from one
 // register. That is base, given back by folded_fixups after the call; or, when base is a guest register (pinned), another
 // one with the fallback for it, as the callback may show the guest its registers (a signal handler's, a crash report's).
-// Only folded accesses are fastmem sites with a displacement (the others are [vaddr] or [r13 + vaddr]).
+// Only folded accesses are fastmem sites with a displacement or an index (the others are [vaddr], or [r13 + vaddr] where
+// nothing is folded and there are no folded_fixups).
 void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -70,7 +71,7 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
             mem = &ops[i];
         }
     }
-    if (!mem || mem->mem.disp.value == 0 || mem->mem.index != ZYDIS_REGISTER_NONE || ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, mem->mem.base) != 64) {
+    if (!mem || (mem->mem.disp.value == 0 && mem->mem.index == ZYDIS_REGISTER_NONE) || ZydisRegisterGetWidth(ZYDIS_MACHINE_MODE_LONG_64, mem->mem.base) != 64) {
         return;
     }
     const int reg = ZydisRegisterGetId(mem->mem.base);
@@ -95,13 +96,18 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     }
     fc.address_reg = address_reg;
     fc.base_reg = reg;
+    if (mem->mem.index != ZYDIS_REGISTER_NONE) {
+        fc.index_reg = ZydisRegisterGetId(mem->mem.index);
+        fc.scale = mem->mem.scale;
+    }
     fc.disp = mem->mem.disp.value;
     fc.fixup_rip = folded_fixups[address_reg];
 }
 
 template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool indexed = ctx.ComputedAtUse(inst->GetArg(1));
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst, indexed ? std::optional<size_t>{1} : std::nullopt);
     const bool ordered = IsOrdered(args[2].GetImmediateAccType());
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
@@ -135,7 +141,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     const s32 disp = ctx.FoldedDisp(inst->GetArg(1));
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+    const auto sum = indexed ? std::optional{ctx.UseSum(inst->GetArg(1).GetInst())} : std::nullopt;
+    const Xbyak::Reg64 vaddr = sum ? sum->base : ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
@@ -147,9 +154,9 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
-        ASSERT(disp == 0 || (!require_abort_handling && !ordered));
+        ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr + disp, ordered);
+        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, sum ? sum->address : src_ptr + disp, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
@@ -205,7 +212,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
 template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool indexed = ctx.ComputedAtUse(inst->GetArg(1));
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst, indexed ? std::optional<size_t>{1} : std::nullopt);
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
@@ -237,16 +245,18 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     }
 
     s32 disp = ctx.FoldedDisp(inst->GetArg(1));
-    Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
+    auto sum = indexed ? std::optional{ctx.UseSum(inst->GetArg(1).GetInst())} : std::nullopt;
+    Xbyak::Reg64 vaddr = sum ? sum->base : ctx.reg_alloc.UseGpr(args[1]);
     const int value_idx = bitsize == 128
                             ? ctx.reg_alloc.UseXmm(args[2]).getIdx()
                             : (ordered ? ctx.reg_alloc.UseScratchGpr(args[2]).getIdx() : ctx.reg_alloc.UseGpr(args[2]).getIdx());
-    if (disp != 0 && bitsize != 128 && value_idx == vaddr.getIdx()) {
+    if ((disp != 0 || sum) && bitsize != 128 && value_idx == vaddr.getIdx()) {
         // x86Sim: the value is the base (str x1, [x1, #8]): the fault fixup would change it too
         const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
-        code.lea(tmp, ptr[vaddr + disp]);
+        code.lea(tmp, ptr[sum ? sum->address : vaddr + disp]);
         vaddr = tmp;
         disp = 0;
+        sum.reset();
     }
 
     const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
@@ -258,9 +268,9 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use fastmem
         bool require_abort_handling = false;
         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
-        ASSERT(disp == 0 || (!require_abort_handling && !ordered));
+        ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
-        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr + disp, value_idx, ordered);
+        const auto location = EmitWriteMemoryMov<bitsize>(code, sum ? sum->address : dest_ptr + disp, value_idx, ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.

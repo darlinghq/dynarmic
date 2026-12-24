@@ -312,6 +312,9 @@ void EmitX64::EmitReplicateBit64(Dynarmic::Backend::X64::EmitContext& ctx, IR::I
 }
 
 void EmitX64::EmitLogicalShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
     const auto carry_inst = inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp);
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -403,6 +406,9 @@ void EmitX64::EmitLogicalShiftLeft32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitLogicalShiftLeft64(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     auto& operand_arg = args[0];
     auto& shift_arg = args[1];
@@ -979,6 +985,16 @@ static u32 GetImm32(Argument& arg, int bitsize) {
 }
 
 static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
+    if (ctx.ComputedAtUse(inst->GetArg(1))) {
+        const auto sum = ctx.UseSum(inst);
+        const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
+        code.lea(result, code.ptr[sum.address]);
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
     if (bitsize == 64 && !ctx.folded_adds.empty() && ctx.IsFoldedAdd(inst)) {
         // x86Sim: folded into the accesses that use it ([base + imm]): the value is base's register
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);

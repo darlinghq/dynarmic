@@ -38,6 +38,18 @@ EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block)
 
 EmitContext::~EmitContext() = default;
 
+EmitContext::Sum EmitContext::UseSum(IR::Inst* add) {
+    const bool scaled = ComputedAtUse(add->GetArg(1));
+    auto args = reg_alloc.GetArgumentInfo(add, scaled ? std::optional<size_t>{1} : std::nullopt);
+    const Xbyak::Reg64 base = reg_alloc.UseGpr(args[0]);
+    if (!scaled) {
+        return {base, base + reg_alloc.UseGpr(args[1])};
+    }
+    IR::Inst* const shift = add->GetArg(1).GetInst();
+    auto shift_args = reg_alloc.GetArgumentInfo(shift);
+    return {base, base + reg_alloc.UseGpr(shift_args[0]) * (1 << shift->GetArg(1).GetU8())};
+}
+
 void EmitContext::EraseInstruction(IR::Inst* inst) {
     block.Instructions().erase(inst);
     inst->ClearArgs();
