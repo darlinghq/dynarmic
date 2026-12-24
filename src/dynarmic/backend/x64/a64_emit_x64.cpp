@@ -3521,7 +3521,7 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
 // x86Sim: guest flags. A compare is nearly always read by the branch or select right after it and then overwritten, but the
 // block that ends in the branch can't see that: it stored NZCV (cmc, lahf, seto, mov) for its successors. This looks ahead in
 // the guest code: where no path reads NZCV before it writes it, the compare leaves the host flags only.
-bool A64EmitX64::FlagsUnreadAt(u64 pc, int budget, int depth) {
+bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
     const u64 start = pc;
     bool frame_restored = false;
     const auto done = [&](bool unread) {
@@ -3543,9 +3543,10 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, int budget, int depth) {
         }
         // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
         // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel. They are
-        // called directly and never restore a frame.
+        // called directly, never restore a frame and are one straight line: no function in iOS 27.2's dyld cache returns
+        // flags to a caller that reads them with a conditional branch between the compare and its ret.
         if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
-            return frame_restored && conf.flags_undefined_across_calls && done(true);
+            return (frame_restored || path == FlagsPath::Branched) && conf.flags_undefined_across_calls && done(true);
         }
         if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
             const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
@@ -3553,22 +3554,28 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, int budget, int depth) {
         }
         if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
             const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && !FlagsReadAt(pc + 4) && FlagsUnreadAt(to, budget - 1, depth - 1) && done(true);
+            return depth > 0 && !FlagsReadAt(pc + 4) && FlagsUnreadAt(to, FlagsPath::Preserved, budget - 1, depth - 1) && done(true);
         }
         if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
             frame_restored = true;
         }
         if ((i & 0xFC00'0000) == 0x1400'0000) {  // b
             const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && FlagsUnreadAt(to, budget - 1, depth - 1) && done(true);
+            return depth > 0 && FlagsUnreadAt(to, path, budget - 1, depth - 1) && done(true);
         }
         if ((i & 0x7E00'0000) == 0x3400'0000 || (i & 0x7E00'0000) == 0x3600'0000) {  // cbz/cbnz, tbz/tbnz
             const bool bit = (i & 0x0200'0000) != 0;
             const s64 off = bit ? static_cast<s64>(static_cast<s32>(i << 13) >> 18) * 4 : static_cast<s64>(static_cast<s32>(i << 8) >> 13) * 4;
-            if (depth <= 0 || !FlagsUnreadAt(pc + off, budget - 1, depth - 1)) {
+            if (path == FlagsPath::Straight) {
+                path = FlagsPath::Branched;
+            }
+            if (depth <= 0 || !FlagsUnreadAt(pc + off, path, budget - 1, depth - 1)) {
                 return false;
             }
             continue;
+        }
+        if ((i & 0xFFE0'001F) == 0xD420'0000) {  // brk: the program ends here
+            return done(true);
         }
         const bool neutral_hint = (i & 0xFFFF'F01F) == 0xD503'201F || (i & 0xFFFF'F01F) == 0xD503'301F;  // nop, bti, pac*; barriers
         if ((i & 0x1C00'0000) == 0x1400'0000 && !neutral_hint) {  // other branches (b.cond, br), exceptions, system
@@ -3606,8 +3613,10 @@ bool A64EmitX64::FlagsReadAt(u64 pc) {
 }
 
 // return_pc: of the call the block ends in, if it does
-bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored) {
-    const auto at = [this](const IR::LocationDescriptor& l) { return FlagsUnreadAt(A64::LocationDescriptor{l}.PC(), 24, 3); };
+bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched) {
+    const auto at = [&](const IR::LocationDescriptor& l) {
+        return FlagsUnreadAt(A64::LocationDescriptor{l}.PC(), return_pc ? FlagsPath::Preserved : branched ? FlagsPath::Branched : FlagsPath::Straight);
+    };
     if (return_pc && FlagsReadAt(*return_pc)) {
         return false;
     }
@@ -3624,10 +3633,10 @@ bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u6
         return at(t->next);
     }
     if (const auto* t = boost::get<IR::Term::If>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, {}, frame_restored) && FlagsUnreadAfter(t->else_, {}, frame_restored);
+        return FlagsUnreadAfter(t->then_, {}, frame_restored, true) && FlagsUnreadAfter(t->else_, {}, frame_restored, true);
     }
     if (const auto* t = boost::get<IR::Term::CheckBit>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, {}, frame_restored) && FlagsUnreadAfter(t->else_, {}, frame_restored);
+        return FlagsUnreadAfter(t->then_, {}, frame_restored, true) && FlagsUnreadAfter(t->else_, {}, frame_restored, true);
     }
     return false;
 }
@@ -3702,12 +3711,12 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 conds.push_back(insts[m]->GetArg(0).GetCond());
                 break;
             case IR::Opcode::A64SideExitIf:
-                needed = !held || !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(1).GetU64()}}.PC(), 24, 3);
+                needed = !held || !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(1).GetU64()}}.PC(), FlagsPath::Branched);
                 conds.push_back(insts[m]->GetArg(0).GetCond());
                 held = false;  // Emit does not follow them past it
                 break;
             case IR::Opcode::A64SideExitIfBit:
-                needed = !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}}.PC(), 24, 3);
+                needed = !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}}.PC(), FlagsPath::Branched);
                 held = false;
                 break;
             case IR::Opcode::A64GetW:
