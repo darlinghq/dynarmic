@@ -636,11 +636,14 @@ bool A64EmitX64::JoinFinalJump(const IR::Block& block) {
     return true;
 }
 
+// Moves the displacement of a link: a CS prefix, which jumps and calls ignore, where a nop would be an instruction more.
+static constexpr u8 kLinkPadding = 0x2E;
+
 void A64EmitX64::RestoreFinalJump(const FinalJump& jump) {
     ASSERT(code.getCurr<const u8*>() >= jump.site + 5);
     u8* p = const_cast<u8*>(jump.start);
     for (; p + 1 != jump.site; p++) {
-        *p = 0x90;
+        *p = kLinkPadding;
     }
     *p = 0xE9;
     WriteRel32(jump.site, nullptr, jump.stub);
@@ -3455,8 +3458,10 @@ std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
 void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     const size_t opcode = op >= 0 ? 2 : 1;
     const u8* const start = code.getCurr();
-    if (const size_t at = (reinterpret_cast<u64>(start) + opcode) & 7; at > 4) {  // the store has to be atomic
-        code.nop(8 - at);
+    if (size_t at = (reinterpret_cast<u64>(start) + opcode) & 7; at > 4) {  // the store has to be atomic
+        for (; at < 8; at++) {
+            code.db(kLinkPadding);
+        }
     }
     if (op >= 0) {
         code.db(0x0F);
