@@ -3591,13 +3591,15 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
         // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
         // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
         // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
-        // frame. The outlined pieces are one straight line, and a stub that answers in the flags does so last.
+        // frame. The outlined pieces are one straight line, and in code that was checked for it (no_flags_returned) nothing
+        // else returns flags.
         if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
             if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
                 flags_returned = true;
                 return done(true);
             }
-            return (frame_restored || path == FlagsPath::Worked) && conf.flags_undefined_across_calls && done(true);
+            const bool checked = path == FlagsPath::Worked && std::any_of(conf.no_flags_returned.begin(), conf.no_flags_returned.end(), [&](const auto& r) { return pc >= r.first && pc < r.second; });
+            return (frame_restored || checked) && conf.flags_undefined_across_calls && done(true);
         }
         if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
             const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;

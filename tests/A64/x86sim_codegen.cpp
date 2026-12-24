@@ -305,7 +305,17 @@ TEST_CASE("x86Sim: flags that a function returns after it branched on them, and 
         0xD43E0000,  // brk #0xf000
         0x9A9F27E2,  // cset x2, lo
         kCmpX5X5, kSvc,
+        0x94000004,  // bl g
+        0x9A9F17E2,  // cset x2, eq
+        kCmpX5X5, kSvc,
+        0xEB01001F,  // g: cmp x0, x1
+        0x54000061,  // b.ne +12
+        0xD2800020,  // mov x0, #1
+        0xD65F03C0,  // ret
+        0xF9000060,  // str x0, [x3]
+        0xD65F03C0,  // ret
     };
+    phone.conf.no_flags_returned[0] = {0x20000, 0x30000};  // other code
     phone.Start();
     for (const u32 before : {0u, 0x40000000u, 0x20000000u}) {
         for (u64 x0 = 1; x0 < 4; x0++) {
@@ -323,9 +333,19 @@ TEST_CASE("x86Sim: flags that a function returns after it branched on them, and 
                 };
                 CHECK(run(kCode) == (x0 == 2 && x3 == 7));
                 CHECK(run(kCode + 8 * 4) == (x0 == 2 ? 9 : x0 < 2));
+                CHECK(run(kCode + 14 * 4) == (x0 == 2));
             }
         }
     }
+}
+
+TEST_CASE("x86Sim: mrs nzcv after msr nzcv has the four flags only", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {0xD51B4209, 0xD53B4200, kSvc};  // msr nzcv, x9; mrs x0, nzcv
+    phone.Start();
+    phone.jit->SetRegister(9, 0x5000130C);
+    phone.Run(kCode);
+    CHECK(phone.jit->GetRegister(0) == 0x50000000);
 }
 
 TEST_CASE("x86Sim: rbit, alone and with the clz of its result", "[a64][x86sim]") {

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "dynarmic/interface/optimization_flags.h"
 
@@ -365,6 +366,11 @@ struct UserConfig {
     /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
     /// standard), so a compare before one need not store it. With shared_translations.
     bool flags_undefined_across_calls = true;
+
+    /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
+    /// caller that reads them: it has none. There a compare before such a ret need not store NZCV either. Other code may have
+    /// them (Dart's identity stub).
+    std::array<std::pair<std::uint64_t, std::uint64_t>, 3> no_flags_returned{};
 
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).
