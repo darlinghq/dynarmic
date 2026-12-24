@@ -2961,11 +2961,21 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
     }
 }
 
+void A64EmitX64::EmitIndirectBranchHaltCheck() {
+    if (!conf.check_halt_on_indirect_branch) {
+        return;
+    }
+    // The guest PC is already in the JIT state: leave Run() before continuing through the RSB or fast dispatch.
+    code.cmp(dword[r15 + JSO(halt_reason)], 0);
+    code.jne(code.GetForceReturnFromRunCodeAddress());
+}
+
 void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
         code.ReturnFromRunCode();
         return;
     }
+    EmitIndirectBranchHaltCheck();
 
     // x86Sim Perf 7: the shared pop handler's hit path inline, so every return site has its own indirect jump
     // (the host's predictor keys on the jump's address: one shared `jmp rax` for every guest return mispredicted 39%
@@ -3008,6 +3018,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
         code.ReturnFromRunCode();
         return;
     }
+    EmitIndirectBranchHaltCheck();
     if (InlineFastDispatch()) {
         EmitInlineFastDispatch(initial_location, false);
         return;

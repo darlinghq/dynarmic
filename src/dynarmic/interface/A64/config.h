@@ -372,6 +372,12 @@ struct UserConfig {
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;
 
+    /// When true, an indirect branch that would continue in translated code through the return stack buffer or the
+    /// fast dispatcher (PopRSBHint, FastDispatchHint) first checks the halt reason and leaves Run() if it is set.
+    /// Without it, a guest loop made only of indirect branches (for example a threaded-code interpreter) never sees
+    /// HaltExecution while ReturnStackBuffer or FastDispatch is enabled.
+    bool check_halt_on_indirect_branch = false;
+
     /// x86Sim: when non-zero, the block at this guest PC is emitted as a hand-written x86 objc_msgSend
     /// cache probe (no A64 translate, no CallSVC). Hits FastDispatch to the IMP; misses go to uncached.
     std::uint64_t inline_objc_msgsend = 0;

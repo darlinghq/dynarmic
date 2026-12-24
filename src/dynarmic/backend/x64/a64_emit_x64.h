@@ -148,6 +148,7 @@ public:
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
     void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
+    void EmitIndirectBranchHaltCheck();
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
     bool InlineFastDispatch() const;
