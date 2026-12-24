@@ -122,6 +122,9 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         if (this->conf.shared_translations) {
             lock.lock();
         }
+        if (const auto restart = AtomicRestartCallback(rip_)) {
+            return *restart;
+        }
         OnFastmemFault(rip_);
         return FastmemCallback(rip_);
     });
@@ -2042,6 +2045,7 @@ void A64EmitX64::ClearCache() {
     ClearFastDispatchTable();
     fastmem_patch_info.clear();
     fastmem_recompile_markers.clear();
+    atomic_restart_sites.clear();
     reloc_entries.clear();
 }
 

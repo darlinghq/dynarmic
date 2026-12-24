@@ -293,6 +293,14 @@ protected:
     bool MapStaticIndex(const std::string& idx_path, u8* begin);
     tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
     std::set<DoNotFastmemMarker> do_not_fastmem;
+    // Inline atomics that restart on a host fault (UserConfig::recompile_on_atomic_fastmem_failure): faulting host
+    // instruction -> (block, guest instruction), and the guest instructions that call the callback from then on.
+    tsl::robin_map<u64, std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> atomic_restart_sites;
+    std::set<u64> do_not_inline_atomic;
+    bool AtomicRestart() const;
+    bool InlineAtomic(IR::Inst* inst) const;
+    void EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vector<const void*> sites);
+    std::optional<FakeCall> AtomicRestartCallback(u64 rip);
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
 
