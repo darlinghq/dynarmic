@@ -49,7 +49,7 @@ public:
     void DataCacheOperationRaised(DataCacheOperation op, const IR::U64& value);
     void InstructionCacheOperationRaised(InstructionCacheOperation op, const IR::U64& value);
     void DataSynchronizationBarrier();
-    void DataMemoryBarrier();
+    void DataMemoryBarrier(u8 option);
     void InstructionSynchronizationBarrier();
     IR::U64 GenericAuthenticationCode(const IR::U64& data, const IR::U64& modifier);
     IR::U32 GetCNTFRQ();

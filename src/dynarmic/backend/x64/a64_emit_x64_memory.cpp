@@ -584,7 +584,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     const size_t log2 = imm & 0xf;
     const unsigned op = imm >> 4;
 
-    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
+    if (!InlineAtomic(inst)) {
         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
         code.CallFunction(&AtomicRMWFallback);
@@ -597,12 +597,14 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
         StripTag(code, vaddr);
         const auto mem = SizedPtr(code, log2, FastmemBase(conf, vaddr));
+        const void* site = code.getCurr();
         if (op == 0) {
             code.lock();
             code.xadd(mem, SizedReg(value, log2));
         } else {
             code.xchg(mem, SizedReg(value, log2));  // xchg with memory is implicitly locked
         }
+        EmitAtomicRestart(ctx, inst, {site});
         Extend(code, value, value, log2, false);
         ctx.reg_alloc.DefineValue(inst, value);
         return;
@@ -623,6 +625,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     }
 
     const auto mem = SizedPtr(code, log2, FastmemBase(conf, vaddr));
+    const void* load_site = code.getCurr();
     switch (log2) {
     case 0: code.movzx(eax, mem); break;
     case 1: code.movzx(eax, mem); break;
@@ -650,9 +653,11 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
         case 3: code.or_(tmp, operand); break;
         }
     }
+    const void* store_site = code.getCurr();
     code.lock();
     code.cmpxchg(mem, SizedReg(tmp, log2));
     code.jnz(loop);
+    EmitAtomicRestart(ctx, inst, {load_site, store_site});
 
     Extend(code, rax, rax, log2, false);
     ctx.reg_alloc.DefineValue(inst, rax);
@@ -677,7 +682,7 @@ void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
+    if (!InlineAtomic(inst)) {
         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
         static constexpr auto fallback = std::array{
@@ -692,15 +697,17 @@ void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2)
     const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
     StripTag(code, vaddr);
+    const void* site = code.getCurr();
     code.lock();
     code.cmpxchg(SizedPtr(code, log2, FastmemBase(conf, vaddr)), SizedReg(desired, log2));
+    EmitAtomicRestart(ctx, inst, {site});
     Extend(code, rax, rax, log2, false);
     ctx.reg_alloc.DefineValue(inst, rax);
 }
 
 void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
+    if (!InlineAtomic(inst)) {
         constexpr u32 stack_space = 32 + ABI_SHADOW_SPACE;
         const auto vaddr = ctx.reg_alloc.UseGpr(args[1]);
         const auto expected = ctx.reg_alloc.UseXmm(args[2]);
@@ -746,8 +753,10 @@ void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
         code.punpckhqdq(result, result);
         code.movq(rcx, result);
     }
+    const void* site = code.getCurr();
     code.lock();
     code.cmpxchg16b(ptr[FastmemBase(conf, vaddr)]);
+    EmitAtomicRestart(ctx, inst, {site});
     code.movq(result, rax);
     if (code.HasHostFeature(HostFeature::SSE41)) {
         code.pinsrq(result, rdx, 1);
@@ -757,6 +766,59 @@ void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
         code.punpcklqdq(result, hi);
     }
     ctx.reg_alloc.DefineValue(inst, result);
+}
+
+bool A64EmitX64::AtomicRestart() const {
+    return conf.recompile_on_atomic_fastmem_failure && conf.check_halt_on_memory_access && exception_handler.SupportsFastmem();
+}
+
+bool A64EmitX64::InlineAtomic(IR::Inst* inst) const {
+    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
+        return false;
+    }
+    return !AtomicRestart() || do_not_inline_atomic.count(inst->GetArg(0).GetU64()) == 0;
+}
+
+// The host instructions in sites can fault (an unmapped or read-only guest page). None of them has changed memory or
+// guest state when it faults, and the guest state in the JIT state is the state before this instruction (every write
+// before a memory access is kept, check_halt_on_memory_access), so the instruction can start again.
+void A64EmitX64::EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vector<const void*> sites) {
+    if (!AtomicRestart()) {
+        return;
+    }
+    const IR::LocationDescriptor instruction{inst->GetArg(0).GetU64()};
+    const IR::LocationDescriptor block = ctx.Location();
+    ctx.deferred_emits.emplace_back([=, this] {
+        const u64 stub = code.getCurr<u64>();
+        code.lea(rsp, ptr[rsp + 8]);  // the return address the fault handler's fake call pushed
+        code.mov(rax, A64::LocationDescriptor{instruction}.PC());
+        code.mov(qword[r15 + JSO(pc)], rax);
+        code.ReturnFromRunCode();  // the dispatcher translates the code at the PC again
+        for (const void* site : sites) {
+            const u64 rip = mcl::bit_cast<u64>(site);
+            fastmem_patch_info.emplace(rip, FastmemPatchInfo{stub, stub});
+            atomic_restart_sites.emplace(rip, std::make_pair(block, instruction));
+        }
+    });
+}
+
+// Runs in the fault handler (with the emitter lock held under shared translations).
+std::optional<FakeCall> A64EmitX64::AtomicRestartCallback(u64 rip) {
+    const auto it = atomic_restart_sites.find(rip);
+    if (it == atomic_restart_sites.end()) {
+        return std::nullopt;
+    }
+    const FastmemPatchInfo* info = fastmem_patch_info.Lookup(rip);
+    if (!info) {
+        return std::nullopt;
+    }
+    const auto [block, instruction] = it->second;
+    do_not_inline_atomic.insert(instruction.Value());
+    InvalidateBasicBlocks({block});
+    if (shared_invalidate_gen) {
+        ++*shared_invalidate_gen;
+    }
+    return FakeCall{.call_rip = info->callback, .ret_rip = info->resume_rip};
 }
 
 }  // namespace Dynarmic::Backend::X64

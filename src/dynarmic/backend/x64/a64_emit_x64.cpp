@@ -122,6 +122,9 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         if (this->conf.shared_translations) {
             lock.lock();
         }
+        if (const auto restart = AtomicRestartCallback(rip_)) {
+            return *restart;
+        }
         OnFastmemFault(rip_);
         return FastmemCallback(rip_);
     });
@@ -2042,6 +2045,7 @@ void A64EmitX64::ClearCache() {
     ClearFastDispatchTable();
     fastmem_patch_info.clear();
     fastmem_recompile_markers.clear();
+    atomic_restart_sites.clear();
     reloc_entries.clear();
 }
 
@@ -2779,8 +2783,19 @@ void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
     code.lfence();
 }
 
-void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext&, IR::Inst*) {
-    code.mfence();
+void A64EmitX64::EmitA64DataMemoryBarrier(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    // CRm<1:0> is the access type the barrier orders: 0b01 loads (DMB LD), 0b10 stores (DMB ST), 0b11 all accesses.
+    // x86-64 does not reorder a load with a later load or store, nor a store with a later store, and translated code
+    // keeps the guest's program order: DMB LD and DMB ST need no instruction. Only a store followed by a load can pass
+    // each other, which a full barrier must prevent. A locked read-modify-write of the stack orders that as MFENCE
+    // does for the write-back memory guest accesses use, and is cheaper on current x86-64 cores.
+    const u8 types = args[0].GetImmediateU8() & 0b11;
+    if (types == 0b01 || types == 0b10) {
+        return;
+    }
+    code.lock();
+    code.or_(dword[rsp], 0);
 }
 
 void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, IR::Inst*) {
@@ -2961,11 +2976,21 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
     }
 }
 
+void A64EmitX64::EmitIndirectBranchHaltCheck() {
+    if (!conf.check_halt_on_indirect_branch) {
+        return;
+    }
+    // The guest PC is already in the JIT state: leave Run() before continuing through the RSB or fast dispatch.
+    code.cmp(dword[r15 + JSO(halt_reason)], 0);
+    code.jne(code.GetForceReturnFromRunCodeAddress());
+}
+
 void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) || is_single_step) {
         code.ReturnFromRunCode();
         return;
     }
+    EmitIndirectBranchHaltCheck();
 
     // x86Sim Perf 7: the shared pop handler's hit path inline, so every return site has its own indirect jump
     // (the host's predictor keys on the jump's address: one shared `jmp rax` for every guest return mispredicted 39%
@@ -3008,6 +3033,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
         code.ReturnFromRunCode();
         return;
     }
+    EmitIndirectBranchHaltCheck();
     if (InlineFastDispatch()) {
         EmitInlineFastDispatch(initial_location, false);
         return;

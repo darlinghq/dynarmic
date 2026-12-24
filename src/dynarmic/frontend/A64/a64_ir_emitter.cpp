@@ -70,8 +70,8 @@ void IREmitter::DataSynchronizationBarrier() {
     Inst(Opcode::A64DataSynchronizationBarrier);
 }
 
-void IREmitter::DataMemoryBarrier() {
-    Inst(Opcode::A64DataMemoryBarrier);
+void IREmitter::DataMemoryBarrier(u8 option) {
+    Inst(Opcode::A64DataMemoryBarrier, Imm8(option));
 }
 
 void IREmitter::InstructionSynchronizationBarrier() {

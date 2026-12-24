@@ -315,6 +315,13 @@ struct UserConfig {
     /// This is only used if fastmem_pointer is set.
     bool fastmem_atomics = true;
 
+    /// With fastmem_atomics and check_halt_on_memory_access: an inline atomic that faults on the host is restarted
+    /// instead of crashing. Its guest instruction is marked to call MemoryAtomicCompareExchange from then on, its block
+    /// is invalidated, and the CPU returns to the dispatcher with the PC at that instruction (the guest state is exact
+    /// at every memory access in this configuration), so the access is done again through the callback, which decides
+    /// whether it faults. Ignored without check_halt_on_memory_access.
+    bool recompile_on_atomic_fastmem_failure = false;
+
     /// This option relates to translation. Generally when we run into an unpredictable
     /// instruction the ExceptionRaised callback is called. If this is true, we define
     /// definite behaviour for some unpredictable instructions.
@@ -371,6 +378,12 @@ struct UserConfig {
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;
+
+    /// When true, an indirect branch that would continue in translated code through the return stack buffer or the
+    /// fast dispatcher (PopRSBHint, FastDispatchHint) first checks the halt reason and leaves Run() if it is set.
+    /// Without it, a guest loop made only of indirect branches (for example a threaded-code interpreter) never sees
+    /// HaltExecution while ReturnStackBuffer or FastDispatch is enabled.
+    bool check_halt_on_indirect_branch = false;
 
     /// x86Sim: when non-zero, the block at this guest PC is emitted as a hand-written x86 objc_msgSend
     /// cache probe (no A64 translate, no CallSVC). Hits FastDispatch to the IMP; misses go to uncached.
