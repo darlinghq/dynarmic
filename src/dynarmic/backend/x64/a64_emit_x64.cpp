@@ -2719,8 +2719,18 @@ void A64EmitX64::GenTerminalHandlers() {
     // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
     // loop. The `mov [r15 + pc], rax` was 7 bytes in every exit, dead once linked (~a fifth of the bytes of hot code
     // lines with the alignment padding), in the image code the AOT slab cannot fit all of.
+    // The small dispatch table first: links of the image to code outside it are never linked (PatchStaticSites), and a few
+    // functions that every process translates for itself take nearly all of them.
     code.align();
     terminal_handler_store_pc_dispatch = code.getCurr<const void*>();
+    if (conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch) && code.HasHostFeature(HostFeature::SSE42)) {
+        Xbyak::Label miss;
+        code.test(dword[r15 + JSO(fpcr)], static_cast<u32>(A64::LocationDescriptor::fpcr_mask));  // see NearDispatch
+        code.jnz(miss, code.T_NEAR);
+        EmitNearDispatchProbe(miss);
+        code.jmp(rsi);
+        code.L(miss);
+    }
     code.mov(qword[r15 + JSO(pc)], rax);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint) {
         code.jmp(terminal_handler_fast_dispatch_hint);
