@@ -1,0 +1,287 @@
+/* This file is part of the dynarmic project.
+ * SPDX-License-Identifier: 0BSD
+ */
+
+// x86Sim: what the x64 backend makes of several guest instructions at once, with the settings of a phone's process (shared
+// translations, guest address == host address without a check, four pinned registers), against plain models of the instructions.
+
+#include <array>
+#include <optional>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <mcl/stdint.hpp>
+
+#include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/exclusive_monitor.h"
+
+using namespace Dynarmic;
+
+namespace {
+
+constexpr u64 kCode = 0x10000;
+constexpr u32 kSvc = 0xD4000001, kCmpX5X5 = 0xEB0500BF;
+
+struct Access {
+    u64 address;
+    std::array<u64, 32> regs;  // [31]: sp
+};
+
+// No address is mapped: every access faults, and its callback sees the guest's registers.
+struct Env final : A64::UserCallbacks {
+    A64::Jit* jit = nullptr;
+    std::vector<u32> code;
+    std::vector<Access> accesses;
+    bool done = false;
+
+    std::array<u64, 32> Registers() const {
+        std::array<u64, 32> r;
+        for (size_t i = 0; i < 31; i++) {
+            r[i] = jit->GetRegister(i);
+        }
+        r[31] = jit->GetSP();
+        return r;
+    }
+    void Note(u64 address) { accesses.push_back({address, Registers()}); }
+    static u64 At(u64 address) { return address * 0x9E3779B97F4A7C15; }
+
+    std::optional<u32> MemoryReadCode(u64 pc) override {
+        const u64 i = (pc - kCode) / 4;
+        return i < code.size() ? std::optional{code[i]} : std::nullopt;
+    }
+    u8 MemoryRead8(u64 a) override { return Note(a), static_cast<u8>(At(a)); }
+    u16 MemoryRead16(u64 a) override { return Note(a), static_cast<u16>(At(a)); }
+    u32 MemoryRead32(u64 a) override { return Note(a), static_cast<u32>(At(a)); }
+    u64 MemoryRead64(u64 a) override { return Note(a), At(a); }
+    A64::Vector MemoryRead128(u64 a) override { return Note(a), A64::Vector{At(a), 1}; }
+    void MemoryWrite8(u64 a, u8) override { Note(a); }
+    void MemoryWrite16(u64 a, u16) override { Note(a); }
+    void MemoryWrite32(u64 a, u32) override { Note(a); }
+    void MemoryWrite64(u64 a, u64) override { Note(a); }
+    void MemoryWrite128(u64 a, A64::Vector) override { Note(a); }
+    void InterpreterFallback(u64, size_t) override { FAIL("interpreted"); }
+    void CallSVC(u32) override {
+        done = true;
+        jit->HaltExecution();
+    }
+    void ExceptionRaised(u64, A64::Exception) override { FAIL("exception"); }
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override { return ~u64(0); }
+    u64 GetCNTPCT() override { return 0; }
+};
+
+struct Phone {
+    Env env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig conf{&env};
+    std::shared_ptr<A64::Jit::SharedCode> shared;
+    std::optional<A64::Jit> jit;
+
+    void Start() {
+        conf.global_monitor = &monitor;
+        conf.fastmem_pointer = 0;
+        conf.fastmem_address_space_bits = 47;
+        conf.silently_mirror_fastmem = false;
+        conf.fastmem_exclusive_access = true;
+        conf.fastmem_unchecked = true;
+        conf.recompile_on_fastmem_failure = false;
+        conf.recompile_on_exclusive_fastmem_failure = false;
+        conf.enable_cycle_counting = false;
+        conf.shared_translations = true;
+        conf.pinned_regs = {31, 0, 8, 19};
+        shared = A64::Jit::MakeSharedCode(conf);
+        jit.emplace(conf, shared);
+        env.jit = &*jit;
+    }
+    void Run(u64 pc) {
+        jit->SetPC(pc);
+        env.done = false;
+        env.accesses.clear();
+        while (!env.done) {
+            jit->Run();
+        }
+    }
+};
+
+bool Holds(u32 cond, u32 nzcv) {
+    const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+    const bool base[] = {z, c, n, v, c && !z, n == v, !z && n == v};
+    return base[cond >> 1] != static_cast<bool>(cond & 1);
+}
+
+u32 Compare(u64 a, u64 b) {
+    const u64 r = a - b;
+    return (r >> 63) << 3 | (r == 0) << 2 | (a >= b) << 1 | ((a ^ b) & (a ^ r)) >> 63;
+}
+
+}  // namespace
+
+TEST_CASE("x86Sim: ccmp for every condition, kind of flags and reader", "[a64][x86sim]") {
+    Phone phone;
+    struct Case {
+        u64 pc;
+        u32 first, nzcv, reader, form;
+    };
+    std::vector<Case> cases;
+    auto& code = phone.env.code;
+    for (u32 form = 0; form < 4; form++) {
+        for (u32 first = 0; first < 14; first++) {
+            for (u32 nzcv = 0; nzcv < 16; nzcv++) {
+                for (u32 reader = 0; reader < 14; reader++) {
+                    cases.push_back({kCode + code.size() * 4, first, nzcv, reader, form});
+                    code.push_back(0xEB01001F);  // cmp x0, x1
+                    if (form == 1) {
+                        code.push_back(0x2A0603E7);  // mov w7, w6
+                        code.push_back(0x910020C9);  // add x9, x6, #8
+                    }
+                    code.push_back(0xFA430040 | first << 12 | nzcv);  // ccmp x2, x3, #nzcv, first
+                    if (form == 2) {
+                        code.push_back(0xFA430040 | first << 12 | nzcv);  // again: on its own flags
+                    }
+                    if (form == 3) {
+                        code.push_back(0x54000060 | reader);  // b.reader +12
+                        code.insert(code.end(), {0xD2800004, 0x14000002, 0xD2800024});  // mov x4, #0; b +8; mov x4, #1
+                    } else {
+                        code.push_back(0x9A9F07E4 | (reader ^ 1) << 12);  // cset x4, reader
+                    }
+                    code.insert(code.end(), {kCmpX5X5, kSvc});
+                }
+            }
+        }
+    }
+    phone.Start();
+    constexpr u64 min = u64(1) << 63;
+    static constexpr std::array<std::pair<u64, u64>, 5> values{{{1, 2}, {2, 2}, {3, 2}, {min, 1}, {1, min}}};
+    size_t wrong = 0;
+    for (const Case& c : cases) {
+        for (const auto& [a, b] : values) {
+            for (const auto& [d, e] : values) {
+                phone.jit->SetRegister(0, a);
+                phone.jit->SetRegister(1, b);
+                phone.jit->SetRegister(2, d);
+                phone.jit->SetRegister(3, e);
+                phone.Run(c.pc);
+                u32 flags = Holds(c.first, Compare(a, b)) ? Compare(d, e) : c.nzcv;
+                if (c.form == 2) {
+                    flags = Holds(c.first, flags) ? Compare(d, e) : c.nzcv;
+                }
+                wrong += phone.jit->GetRegister(4) != static_cast<u64>(Holds(c.reader, flags));
+            }
+        }
+    }
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("x86Sim: a fault of an access whose address has several parts", "[a64][x86sim]") {
+    Phone phone;
+    struct Case {
+        u64 pc;
+        u32 insn;
+    };
+    std::vector<Case> cases;
+    // base, index, value: pinned (0, 8, 19, 31: sp) and not, the value also as the base or the index
+    static constexpr std::array<std::array<u32, 3>, 10> regs{{{0, 1, 2}, {1, 0, 2}, {1, 2, 0}, {31, 1, 8}, {8, 19, 0}, {0, 1, 0}, {0, 1, 1}, {2, 3, 2}, {2, 3, 3}, {4, 4, 5}}};
+    for (const auto& [n, m, t] : regs) {
+        for (u32 what = 0; what < 5 * 2 * 4 * 2; what++) {
+            static constexpr u32 extend[] = {2, 3, 6, 7};
+            const u32 size = what % 5, load = what / 5 % 2;
+            const u32 op = size == 4 ? 0x3CA00800 | load << 22 : 0x38200800 | size << 30 | load << 22;
+            cases.push_back({0, op | m << 16 | extend[what / 10 % 4] << 13 | what / 40 << 12 | n << 5 | t});
+        }
+        cases.push_back({0, 0xF9400400 | n << 5 | t});  // ldr xt, [xn, #8]
+        cases.push_back({0, 0xF9000400 | n << 5 | t});  // str xt, [xn, #8]
+    }
+    for (auto& c : cases) {
+        c.pc = kCode + phone.env.code.size() * 4;
+        phone.env.code.insert(phone.env.code.end(), {c.insn, kSvc});
+    }
+    phone.Start();
+    for (const Case& c : cases) {
+        CAPTURE(c.insn);
+        for (u64 i = 0; i < 31; i++) {
+            phone.jit->SetRegister(i, i % 3 == 1 ? 0xFFFF'FFFF'F000'0000 + i * 0x111 : 0x2000'0000'0000 + i * 0x10010);
+        }
+        phone.jit->SetSP(0x2000'1234'0000);
+        std::array<u64, 32> before = phone.env.Registers();
+        phone.Run(c.pc);
+        const u32 n = c.insn >> 5 & 31, m = c.insn >> 16 & 31, t = c.insn & 31, option = c.insn >> 13 & 7;
+        const bool vector = c.insn & 0x0400'0000, indexed = !(c.insn & 0x0100'0000), load = c.insn & 0x0040'0000;
+        const u32 size = vector ? 4 : c.insn >> 30;
+        const u64 index = option == 2 ? static_cast<u32>(before[m]) : option == 6 ? static_cast<u64>(static_cast<s64>(static_cast<s32>(before[m]))) : before[m];
+        const u64 address = before[n] + (indexed ? index << (c.insn & 0x1000 ? size : 0) : 8);
+        REQUIRE(phone.env.accesses.size() == 1);
+        REQUIRE(phone.env.accesses[0].address == address);
+        REQUIRE(phone.env.accesses[0].regs == before);
+        if (load && !vector) {
+            before[t] = Env::At(address) & (~u64(0) >> (64 - (8 << size)));
+        }
+        REQUIRE(phone.env.Registers() == before);
+    }
+}
+
+TEST_CASE("x86Sim: loads near a constant that a register holds", "[a64][x86sim]") {
+    Phone phone;
+    // adrp into a pinned register and into another, loads from it, a new value for it, and another load
+    static constexpr std::array<u32, 3> pages{8, 9, 19};
+    for (const u32 r : pages) {
+        phone.env.code.insert(phone.env.code.end(), {
+            0x90000000 | r,                             // adrp xr, page of the pc
+            0xF9400800 | r << 5 | 1,                    // ldr x1, [xr, #16]
+            0xF9401000 | r << 5 | 2,                    // ldr x2, [xr, #32]
+            0xF9000C00 | r << 5 | r,                    // str xr, [xr, #24]
+            0x91002000 | r << 5 | r,                    // add xr, xr, #8
+            0xF9401400 | r << 5 | 3,                    // ldr x3, [xr, #40]
+            0xF9400400 | r << 5 | r,                    // ldr xr, [xr, #8]
+            0xF9400000 | r << 5 | 4,                    // ldr x4, [xr]
+            kSvc,
+        });
+    }
+    phone.Start();
+    for (size_t i = 0; i < pages.size(); i++) {
+        CAPTURE(pages[i]);
+        phone.Run(kCode + i * 9 * 4);
+        const auto& a = phone.env.accesses;
+        REQUIRE(a.size() == 6);
+        const u64 at[] = {kCode + 16, kCode + 32, kCode + 24, kCode + 48, kCode + 16, Env::At(kCode + 16)};
+        for (size_t k = 0; k < 6; k++) {
+            CAPTURE(k);
+            CHECK(a[k].address == at[k]);
+            CHECK(a[k].regs[pages[i]] == (k < 3 ? kCode : k < 5 ? kCode + 8 : Env::At(kCode + 16)));
+        }
+        CHECK(phone.jit->GetRegister(1) == Env::At(kCode + 16));
+        CHECK(phone.jit->GetRegister(3) == Env::At(kCode + 48));
+        CHECK(phone.jit->GetRegister(4) == Env::At(Env::At(kCode + 16)));
+    }
+}
+
+TEST_CASE("x86Sim: flags that a call leaves alone, and that a function returns", "[a64][x86sim]") {
+    Phone phone;
+    auto& code = phone.env.code;
+    code = {
+        0xEB01001F,  // cmp x0, x1
+        0x54000040,  // b.eq +8
+        0xD503201F,  // nop
+    };
+    code.push_back(0x94000000 | (28 - 3));  // bl f
+    code.resize(23, 0xD503201F);
+    code.insert(code.end(), {0x9A9F27E2,     // cset x2, lo: past what is looked at after a call
+                             0x94000000 | (30 - 24),  // bl g
+                             0x9A9F17E4,     // cset x4, eq
+                             kCmpX5X5, kSvc});
+    REQUIRE(code.size() == 28);
+    code.insert(code.end(), {0x91000463, 0xD65F03C0});  // f: add x3, x3, #1; ret
+    code.insert(code.end(), {0xEB07001F, 0xD65F03C0});  // g: cmp x0, x7; ret
+    phone.Start();
+    for (u64 x0 = 1; x0 < 5; x0++) {
+        phone.jit->SetRegister(0, x0);
+        phone.jit->SetRegister(1, 3);
+        phone.jit->SetRegister(3, 0);
+        phone.jit->SetRegister(7, 2);
+        phone.jit->SetRegister(30, 0);
+        phone.Run(kCode);
+        CAPTURE(x0);
+        CHECK(phone.jit->GetRegister(2) == (x0 < 3));
+        CHECK(phone.jit->GetRegister(3) == 1);
+        CHECK(phone.jit->GetRegister(4) == (x0 == 2));
+    }
+}
