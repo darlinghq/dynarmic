@@ -119,8 +119,8 @@ struct EmitContext {
         return 0;
     }
     // x86Sim: values that emit nothing where they stand, because the one instruction that uses them computes them: a shift by 1
-    // to 3 for an lea or an address (a + b * 8), and the Add64(base, index) that is the address of a plain fastmem access
-    // (A64EmitX64::FoldAddresses)
+    // to 3 for an lea or an address (a + b * 8), the reversed bits a CountLeadingZeros is of (A64EmitX64::FindComputedAtUse), and
+    // the Add64(base, index) that is the address of a plain fastmem access (FoldAddresses)
     std::vector<const IR::Inst*> computed_at_use;
     bool ComputedAtUse(const IR::Value& v) const {
         return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
@@ -157,6 +157,7 @@ struct EmitContext {
         case IR::Opcode::Not32:
         case IR::Opcode::Mul32:
         case IR::Opcode::CountLeadingZeros32:
+        case IR::Opcode::ReverseBits32:
         case IR::Opcode::MostSignificantWord:
         case IR::Opcode::SignExtendByteToWord:
         case IR::Opcode::SignExtendHalfToWord:

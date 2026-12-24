@@ -1682,7 +1682,54 @@ void EmitX64::EmitByteReverseDual(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
+static void EmitReverseBits(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
+    if (ctx.ComputedAtUse(IR::Value{inst})) {
+        return;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const Xbyak::Reg result = ctx.reg_alloc.UseScratchGpr(args[0]).changeBit(bitsize);
+    const Xbyak::Reg tmp = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+    const Xbyak::Reg mask = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+
+    bitsize == 64 ? code.bswap(result.cvt64()) : code.bswap(result.cvt32());
+    for (const auto& [shift, bits] : {std::pair{4, u64(0x0F0F'0F0F'0F0F'0F0F)}, {2, u64(0x3333'3333'3333'3333)}, {1, u64(0x5555'5555'5555'5555)}}) {
+        code.mov(mask, bitsize == 64 ? bits : static_cast<u32>(bits));
+        code.mov(tmp, result);
+        code.shr(result, shift);
+        code.and_(result, mask);
+        code.and_(tmp, mask);
+        code.shl(tmp, shift);
+        code.or_(result, tmp);
+    }
+
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
+void EmitX64::EmitReverseBits32(EmitContext& ctx, IR::Inst* inst) {
+    EmitReverseBits(code, ctx, inst, 32);
+}
+
+void EmitX64::EmitReverseBits64(EmitContext& ctx, IR::Inst* inst) {
+    EmitReverseBits(code, ctx, inst, 64);
+}
+
+// x86Sim: the leading zeros of reversed bits (rbit, clz: a compiler's count of trailing zeros)
+static bool EmitCountTrailingZeros(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
+    if (!ctx.ComputedAtUse(inst->GetArg(0))) {
+        return false;
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst->GetArg(0).GetInst());
+    const Xbyak::Reg source = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
+    const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+    bitsize == 64 ? code.tzcnt(result.cvt64(), source) : code.tzcnt(result.cvt32(), source);
+    ctx.reg_alloc.DefineValue(inst, result);
+    return true;
+}
+
 void EmitX64::EmitCountLeadingZeros32(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitCountTrailingZeros(code, ctx, inst, 32)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (code.HasHostFeature(HostFeature::LZCNT)) {
         const Xbyak::Reg32 source = ctx.reg_alloc.UseGpr(args[0]).cvt32();
@@ -1707,6 +1754,9 @@ void EmitX64::EmitCountLeadingZeros32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitCountLeadingZeros64(EmitContext& ctx, IR::Inst* inst) {
+    if (EmitCountTrailingZeros(code, ctx, inst, 64)) {
+        return;
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (code.HasHostFeature(HostFeature::LZCNT)) {
         const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]).cvt64();

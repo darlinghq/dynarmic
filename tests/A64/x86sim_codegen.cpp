@@ -285,3 +285,41 @@ TEST_CASE("x86Sim: flags that a call leaves alone, and that a function returns",
         CHECK(phone.jit->GetRegister(4) == (x0 == 2));
     }
 }
+
+TEST_CASE("x86Sim: rbit, alone and with the clz of its result", "[a64][x86sim]") {
+    Phone phone;
+    phone.env.code = {
+        0xDAC00001,              // rbit x1, x0
+        0x5AC00002,              // rbit w2, w0
+        0xDAC00003, 0xDAC01063,  // rbit x3, x0; clz x3, x3
+        0x5AC00004, 0x5AC01084,  // rbit w4, w0; clz w4, w4
+        0xDAC00005, 0xDAC010A6,  // rbit x5, x0; clz x6, x5
+        kSvc,
+    };
+    phone.Start();
+    for (const u64 x : {u64(0), u64(1), u64(1) << 63, u64(1) << 32, u64(0x0123'4567'89AB'CDEF), ~u64(0), u64(0xFFFF'0000'0000'0000)}) {
+        CAPTURE(x);
+        phone.jit->SetRegister(0, x);
+        phone.Run(kCode);
+        const auto reversed = [&](int bits) {
+            u64 r = 0;
+            for (int i = 0; i < bits; i++) {
+                r |= (x >> i & 1) << (bits - 1 - i);
+            }
+            return r;
+        };
+        const auto trailing = [&](int bits) {
+            int n = 0;
+            while (n < bits && !(x >> n & 1)) {
+                n++;
+            }
+            return static_cast<u64>(n);
+        };
+        CHECK(phone.jit->GetRegister(1) == reversed(64));
+        CHECK(phone.jit->GetRegister(2) == reversed(32));
+        CHECK(phone.jit->GetRegister(3) == trailing(64));
+        CHECK(phone.jit->GetRegister(4) == trailing(32));
+        CHECK(phone.jit->GetRegister(5) == reversed(64));
+        CHECK(phone.jit->GetRegister(6) == trailing(64));
+    }
+}

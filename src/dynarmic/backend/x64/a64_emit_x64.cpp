@@ -357,6 +357,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.pinned_guest_regs = pinned_guest_regs;
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    FindComputedAtUse(ctx);
     FoldAddresses(ctx);
     flag_lookahead.clear();
     x30_stored.reset();

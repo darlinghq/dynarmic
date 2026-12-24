@@ -346,6 +346,7 @@ protected:
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
     // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
+    void FindComputedAtUse(A64EmitContext& ctx);
     void FoldAddresses(A64EmitContext& ctx);
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();
