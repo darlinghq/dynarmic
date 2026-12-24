@@ -309,6 +309,12 @@ struct UserConfig {
     /// callbacks.
     bool recompile_on_exclusive_fastmem_failure = true;
 
+    /// Determines if LSE atomics (LDADD, SWP, CAS and the like) access fastmem_pointer inline. These inline accesses
+    /// have no fallback: a host fault on one is not recovered. If false, they call MemoryAtomicCompareExchange, so an
+    /// atomic on an unmapped or read-only address reports a memory abort like any other access.
+    /// This is only used if fastmem_pointer is set.
+    bool fastmem_atomics = true;
+
     /// This option relates to translation. Generally when we run into an unpredictable
     /// instruction the ExceptionRaised callback is called. If this is true, we define
     /// definite behaviour for some unpredictable instructions.

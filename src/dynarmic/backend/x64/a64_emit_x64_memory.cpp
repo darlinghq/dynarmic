@@ -584,7 +584,7 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     const size_t log2 = imm & 0xf;
     const unsigned op = imm >> 4;
 
-    if (!conf.fastmem_pointer) {
+    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
         code.CallFunction(&AtomicRMWFallback);
@@ -677,7 +677,7 @@ void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
-    if (!conf.fastmem_pointer) {
+    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
         ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
         static constexpr auto fallback = std::array{
@@ -700,7 +700,7 @@ void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2)
 
 void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (!conf.fastmem_pointer) {
+    if (!conf.fastmem_pointer || !conf.fastmem_atomics) {
         constexpr u32 stack_space = 32 + ABI_SHADOW_SPACE;
         const auto vaddr = ctx.reg_alloc.UseGpr(args[1]);
         const auto expected = ctx.reg_alloc.UseXmm(args[2]);
