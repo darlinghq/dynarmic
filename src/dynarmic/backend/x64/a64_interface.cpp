@@ -815,7 +815,9 @@ private:
             Optimization::PolyfillPass(ir_block, polyfill_options);
             Optimization::A64CallbackConfigPass(ir_block, conf);
             Optimization::NamingPass(ir_block);
-            if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+            // The pass keeps every register write that comes before a memory access (it may fault), so the guest state is
+            // exact at the access, which is what check_halt_on_memory_access needs when an access halts.
+            if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
                 Optimization::A64GetSetElimination(ir_block);
                 Optimization::DeadCodeElimination(ir_block);
             }
