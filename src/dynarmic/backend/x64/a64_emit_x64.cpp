@@ -3568,6 +3568,10 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
         // called directly, never restore a frame and are one straight line: no function in iOS 27.2's dyld cache returns
         // flags to a caller that reads them with a conditional branch between the compare and its ret.
         if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
+            if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
+                flags_returned = true;
+                return done(true);
+            }
             return (frame_restored || path == FlagsPath::Branched) && conf.flags_undefined_across_calls && done(true);
         }
         if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
@@ -3576,7 +3580,14 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
         }
         if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
             const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && !FlagsReadAt(pc + 4) && FlagsUnreadAt(to, FlagsPath::Preserved, budget - 1, depth - 1) && done(true);
+            bool returned;
+            if (depth <= 0 || FlagsReadAt(pc + 4) || !FlagsUnreadInCall(to, returned, budget - 1, depth - 1)) {
+                return false;
+            }
+            if (!returned) {
+                return done(true);
+            }
+            continue;
         }
         if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
             frame_restored = true;
@@ -3611,6 +3622,14 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
     return false;
 }
 
+// returned: whether the function may come back with the flags it was called with.
+bool A64EmitX64::FlagsUnreadInCall(u64 pc, bool& returned, int budget, int depth) {
+    const bool outer = std::exchange(flags_returned, false);
+    const bool unread = FlagsUnreadAt(pc, FlagsPath::Called, budget, depth);
+    returned = std::exchange(flags_returned, outer);
+    return unread;
+}
+
 // Whether the code a call returns to reads NZCV before it writes it: hand-written code keeps a compare across a call that it
 // knows to leave the flags alone (dav1d's save_tmvs in WebCore: cmp; blr; b.lt).
 bool A64EmitX64::FlagsReadAt(u64 pc) {
@@ -3637,7 +3656,12 @@ bool A64EmitX64::FlagsReadAt(u64 pc) {
 // return_pc: of the call the block ends in, if it does
 bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched) {
     const auto at = [&](const IR::LocationDescriptor& l) {
-        return FlagsUnreadAt(A64::LocationDescriptor{l}.PC(), return_pc ? FlagsPath::Preserved : branched ? FlagsPath::Branched : FlagsPath::Straight);
+        const u64 pc = A64::LocationDescriptor{l}.PC();
+        if (!return_pc) {
+            return FlagsUnreadAt(pc, branched ? FlagsPath::Branched : FlagsPath::Straight);
+        }
+        bool returned;
+        return FlagsUnreadInCall(pc, returned) && (!returned || FlagsUnreadAt(*return_pc, FlagsPath::Straight));
     };
     if (return_pc && FlagsReadAt(*return_pc)) {
         return false;

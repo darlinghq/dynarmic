@@ -287,9 +287,12 @@ protected:
     bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched = false);
     bool FlagsReadAt(u64 pc);
     // What a ret says about flags that were set before it: nothing by itself. Those of a function that restores a frame or
-    // branched on a condition since are of no use to its caller (see FlagsUnreadAt); Preserved: set by the caller's code
-    enum class FlagsPath { Straight, Branched, Preserved };
-    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 24, int depth = 3);
+    // branched on a condition since are of no use to its caller (see FlagsUnreadAt). Called: set before the call of the
+    // function; its ret says so (flags_returned), as the code after the call decides then
+    enum class FlagsPath { Straight, Branched, Called };
+    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
+    bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
+    bool flags_returned = false;
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
 #define OPCODE(...)
 #define A32OPC(...)
