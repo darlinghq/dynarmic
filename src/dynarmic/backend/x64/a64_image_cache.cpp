@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -44,7 +45,7 @@ struct Header {
     u64 code_size;
     u64 const_pool_used;
     u64 old_bases[static_cast<size_t>(A64EmitX64::RelocKind::Count)];
-    u64 n_blocks, n_relocs, n_fastmem, n_links, n_markers, n_restarts;
+    u64 n_blocks, n_relocs, n_fastmem, n_links, n_markers, n_restarts, n_extents;
     u64 payload_hash;  // of everything after the header
     u64 header_hash;   // of the header up to this field
 };
@@ -60,6 +61,13 @@ u64 RegionPC(const A64EmitX64::RegionBlock& b) {
 u64 FilePC(const FileBlock& b) {
     return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
 }
+
+// Code the file holds, sorted by offset. The code cache also has the code of blocks that are not saved, often more than
+// that of the others: those parts are left out of the file and stay untouched when it is loaded.
+struct FileExtent {
+    u32 off, size;
+};
+static_assert(sizeof(FileExtent) == 8);
 
 struct FileReloc {
     u32 off;
@@ -126,9 +134,9 @@ void MixInto(u64& h, u64 v) {
 
 // Sends a link in a copy of the code to its stub.
 template<typename L>
-void UnlinkIn(std::vector<u8>& slab, const L& l) {
+void UnlinkIn(u8* slab, const L& l) {
     const s32 to_stub = l.stub - 4;
-    std::memcpy(slab.data() + l.site_off, &to_stub, 4);
+    std::memcpy(slab + l.site_off, &to_stub, 4);
 }
 
 template<typename T>
@@ -320,7 +328,8 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
     std::vector<FileReloc> relocs;
     std::vector<FileMarker> markers;
     std::vector<FileRestart> restarts;
-    std::vector<u8> slab, pool;
+    std::vector<FileExtent> extents;
+    std::vector<u8> payload, pool;
     Header hdr{};
 
     {
@@ -475,11 +484,16 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         }
 
         const auto kept = [&cands](u32 c) { return cands[c].keep; };
-        slab.assign(static_cast<size_t>(code_size), 0xCC);
+        // Uninitialised: only the parts that are written take memory.
+        const std::unique_ptr<u8[]> slab{new u8[static_cast<size_t>(code_size)]};
+        const auto keep_code = [&](const u8* from, size_t size) {
+            std::memcpy(slab.get() + (from - begin), from, size);
+            extents.push_back({static_cast<u32>(from - begin), static_cast<u32>(size)});
+        };
         size_t n_blocks = 0;
         for (const auto& c : cands) {
             if (c.keep) {
-                std::memcpy(slab.data() + c.off, begin + c.off, c.size);
+                keep_code(begin + c.off, c.size);
                 n_blocks++;
             }
         }
@@ -490,7 +504,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         for (const auto& [c, l] : links) {
             if (kept(c)) {
                 const auto [from, to] = ColdCode(begin + l.site_off + l.stub);
-                std::memcpy(slab.data() + (from - begin), from, static_cast<size_t>(to - from));
+                keep_code(from, static_cast<size_t>(to - from));
             }
         }
 
@@ -510,7 +524,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         std::vector<FileLink> out_links;
         for (const auto& [c, l] : links) {
             if (kept(c)) {
-                UnlinkIn(slab, l);
+                UnlinkIn(slab.get(), l);
                 out_links.push_back(l);
             }
         }
@@ -568,30 +582,59 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         hdr.n_markers = markers.size();
         hdr.n_restarts = restarts.size();
 
+        // One extent for parts next to each other, or nearly
+        std::sort(extents.begin(), extents.end(), [](const FileExtent& a, const FileExtent& b) { return a.off < b.off; });
+        size_t n_extents = 0;
+        u64 stored = 0;
+        for (const auto& e : extents) {
+            if (e.size == 0) {
+                continue;
+            }
+            if (n_extents) {
+                auto& last = extents[n_extents - 1];
+                const u64 last_end = u64{last.off} + last.size, e_end = u64{e.off} + e.size;
+                if (e.off <= last_end + 64) {
+                    if (e.off > last_end) {
+                        std::memset(slab.get() + last_end, 0xCC, static_cast<size_t>(e.off - last_end));
+                    }
+                    if (e_end > last_end) {
+                        last.size = static_cast<u32>(e_end - last.off);
+                        stored += e_end - last_end;
+                    }
+                    continue;
+                }
+            }
+            stored += e.size;
+            extents[n_extents++] = e;
+        }
+        extents.resize(n_extents);
+        hdr.n_extents = n_extents;
+
         // The payload, in file order (the lock is no longer needed for it, but it is cheap compared to the write).
-        std::vector<u8> payload;
         const auto put = [&payload](const void* p, size_t n) {
             payload.insert(payload.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
         };
-        payload.reserve(blocks.size() * sizeof(FileBlock) + slab.size() + pool.size() + (1 << 20));
+        payload.reserve(blocks.size() * sizeof(FileBlock) + static_cast<size_t>(stored) + pool.size() + (1 << 20));
         put(blocks.data(), blocks.size() * sizeof(FileBlock));
         put(relocs.data(), relocs.size() * sizeof(FileReloc));
         put(fms.data(), fms.size() * sizeof(FileFastmem));
         put(out_links.data(), out_links.size() * sizeof(FileLink));
         put(markers.data(), markers.size() * sizeof(FileMarker));
         put(restarts.data(), restarts.size() * sizeof(FileRestart));
-        put(slab.data(), slab.size());
+        put(extents.data(), extents.size() * sizeof(FileExtent));
+        for (const auto& e : extents) {
+            put(slab.get() + e.off, e.size);
+        }
         put(pool.data(), pool.size());
-        slab = std::move(payload);
         image_cache_end = begin_u + code_size;
     }
 
-    hdr.payload_hash = Hash(slab.data(), slab.size());
+    hdr.payload_hash = Hash(payload.data(), payload.size());
     hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(Header, header_hash));
-    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || std::fwrite(slab.data(), 1, slab.size(), f) != slab.size()) {
+    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || std::fwrite(payload.data(), 1, payload.size(), f) != payload.size()) {
         return 0;
     }
-    return sizeof hdr + slab.size();
+    return sizeof hdr + payload.size();
 }
 
 size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id) {
@@ -618,15 +661,24 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     std::vector<FileLink> links;
     std::vector<FileMarker> markers;
     std::vector<FileRestart> restarts;
+    std::vector<FileExtent> extents;
     if (!Take(p, end, blocks, hdr.n_blocks) || !Take(p, end, relocs, hdr.n_relocs) || !Take(p, end, fms, hdr.n_fastmem) ||
-        !Take(p, end, links, hdr.n_links) || !Take(p, end, markers, hdr.n_markers) || !Take(p, end, restarts, hdr.n_restarts)) {
+        !Take(p, end, links, hdr.n_links) || !Take(p, end, markers, hdr.n_markers) || !Take(p, end, restarts, hdr.n_restarts) || !Take(p, end, extents, hdr.n_extents)) {
         return 0;
     }
-    if (hdr.code_size > static_cast<u64>(end - p) || hdr.const_pool_used != static_cast<u64>(end - p) - hdr.code_size) {
+    u64 stored = 0, extent_end = 0;
+    for (const auto& e : extents) {
+        if (e.off < extent_end || e.size == 0) {
+            return 0;
+        }
+        extent_end = u64{e.off} + e.size;
+        stored += e.size;
+    }
+    if (extent_end > hdr.code_size || stored > static_cast<u64>(end - p) || hdr.const_pool_used != static_cast<u64>(end - p) - stored) {
         return 0;
     }
     const u8* const file_code = p;
-    const u8* const file_pool = p + hdr.code_size;
+    const u8* const file_pool = p + stored;
 
     std::unique_lock lock{shared_mutex};
     u8* const begin = const_cast<u8*>(static_cast<const u8*>(code.GetCodeBegin()));
@@ -715,7 +767,11 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     }
 
     code.EnableWriting();
-    std::memcpy(begin, file_code, static_cast<size_t>(hdr.code_size));
+    const u8* from = file_code;
+    for (const auto& e : extents) {
+        std::memcpy(begin + e.off, from, e.size);
+        from += e.size;
+    }
     for (const auto& r : relocs) {
         const u64 old_base = hdr.old_bases[r.kind], new_base = new_bases[r.kind];
         u64 v;
@@ -1203,7 +1259,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         std::vector<RegionLink> out_links;
         for (const auto& [c, l] : links) {
             if (kept(c)) {
-                UnlinkIn(slab, l);
+                UnlinkIn(slab.data(), l);
                 out_links.push_back(l);
             }
         }
