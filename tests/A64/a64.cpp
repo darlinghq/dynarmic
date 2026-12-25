@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
 
+#include "../rand_int.h"
 #include "./testenv.h"
 #include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/common/fp/fpsr.h"
@@ -2493,6 +2494,103 @@ TEST_CASE("A64: UCVTF keeps every register", "[a64]") {
                 REQUIRE(jit.GetRegister(i) == ((u64(i) << 32) + 1) * 2);
             }
             REQUIRE(jit.GetVector(0) == Vector{number == 12345 ? 0x4640e400u : 0x5f800000u, 0});
+        }
+    }
+}
+
+TEST_CASE("A64: FJCVTZS", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{&env}};
+    env.code_mem.emplace_back(0x1e7e0009);  // fjcvtzs w9, d0
+    env.code_mem.emplace_back(0xd53b420a);  // mrs x10, nzcv
+    env.code_mem.emplace_back(0x1a9f17eb);  // cset w11, eq
+    env.code_mem.emplace_back(0x14000000);  // b .
+
+    constexpr u32 Z = 0x40000000, IOC = 0x01, IXC = 0x10, IDC = 0x80, FZ = 1 << 24, DN = 1 << 25, RP = 1 << 22, RM = 2 << 22;
+    const auto check = [&](u64 value, u32 result, u32 nzcv, u32 fpsr, u32 fpcr) {
+        CAPTURE(value, fpcr);
+        jit.SetPC(0);
+        jit.SetFpcr(fpcr);
+        jit.SetFpsr(0);
+        jit.SetPstate(0xF0000000);
+        jit.SetVector(0, {value, ~u64(0)});
+        jit.SetRegister(9, ~u64(0));
+        env.ticks_left = env.code_mem.size();
+        jit.Run();
+        REQUIRE(jit.GetRegister(9) == result);
+        REQUIRE(jit.GetRegister(10) == nzcv);
+        REQUIRE(jit.GetRegister(11) == nzcv / Z);
+        REQUIRE((jit.GetPstate() & 0xF0000000) == nzcv);
+        REQUIRE((jit.GetFpsr() & ~IDC) == fpsr);
+        REQUIRE(jit.GetVector(0) == Vector{value, ~u64(0)});
+    };
+
+    // What an Apple M-series processor gives
+    struct Case {
+        u64 value;
+        u32 result, nzcv, fpsr;
+    };
+    static constexpr Case cases[] = {
+        {0x0000000000000000, 0x00000000, Z, 0},  // 0
+        {0x8000000000000000, 0x00000000, 0, 0},  // -0
+        {0x3FF0000000000000, 0x00000001, Z, 0},  // 1
+        {0xBFF0000000000000, 0xFFFFFFFF, Z, 0},  // -1
+        {0x3FE0000000000000, 0x00000000, 0, IXC},  // 0.5
+        {0xBFE0000000000000, 0x00000000, 0, IXC},  // -0.5
+        {0x3FF8000000000000, 0x00000001, 0, IXC},  // 1.5
+        {0xBFF8000000000000, 0xFFFFFFFF, 0, IXC},  // -1.5
+        {0x3FEFFFFFFFFFFFFF, 0x00000000, 0, IXC},  // 0.99999999999999989
+        {0x41DFFFFFFFC00000, 0x7FFFFFFF, Z, 0},  // 2147483647
+        {0x41DFFFFFFFE00000, 0x7FFFFFFF, 0, IXC},  // 2147483647.5
+        {0x41E0000000000000, 0x80000000, 0, IOC},  // 2147483648
+        {0xC1E0000000000000, 0x80000000, Z, 0},  // -2147483648
+        {0xC1E0000000100000, 0x80000000, 0, IXC},  // -2147483648.5
+        {0xC1E0000000200000, 0x7FFFFFFF, 0, IOC},  // -2147483649
+        {0x41EFFFFFFFE00000, 0xFFFFFFFF, 0, IOC},  // 4294967295
+        {0x41F0000000000000, 0x00000000, 0, IOC},  // 4294967296
+        {0x41F0000000180000, 0x00000001, 0, IOC},  // 4294967297.5
+        {0xC1F0000000100000, 0xFFFFFFFF, 0, IOC},  // -4294967297
+        {0x433FFFFFFFFFFFFF, 0xFFFFFFFF, 0, IOC},  // 9007199254740991
+        {0x4340000000000000, 0x00000000, 0, IOC},  // 9007199254740992
+        {0x4340000000000001, 0x00000002, 0, IOC},  // 9007199254740994
+        {0xC340000000000001, 0xFFFFFFFE, 0, IOC},  // -9007199254740994
+        {0x43E0000000000000, 0x00000000, 0, IOC},  // 9.2233720368547758e+18
+        {0x43F0000000000001, 0x00001000, 0, IOC},  // 1.8446744073709556e+19
+        {0x4540000000000000, 0x00000000, 0, IOC},  // 3.8685626227668134e+25
+        {0x7FEFFFFFFFFFFFFF, 0x00000000, 0, IOC},  // 1.7976931348623157e+308
+        {0x4202A05F20000000, 0x540BE400, 0, IOC},  // 10000000000
+        {0xC202A05F20000000, 0xABF41C00, 0, IOC},  // -10000000000
+        {0x7FF0000000000000, 0x00000000, 0, IOC},  // inf
+        {0xFFF0000000000000, 0x00000000, 0, IOC},  // -inf
+        {0x7FF8000000000000, 0x00000000, 0, IOC},  // nan
+        {0x7FF0000000000001, 0x00000000, 0, IOC},  // nan
+        {0xFFF8000000001234, 0x00000000, 0, IOC},  // nan
+        {0x0010000000000000, 0x00000000, 0, IXC},  // 2.2250738585072014e-308
+        {0x8010000000000000, 0x00000000, 0, IXC},  // -2.2250738585072014e-308
+    };
+    for (const u32 fpcr : {0u, FZ, DN, RP, RM, FZ | RM}) {
+        for (const Case& c : cases) {
+            check(c.value, c.result, c.nzcv, c.fpsr, fpcr);
+        }
+        // Subnormal numbers: a fraction, or the zero they are flushed to (an x64 host does not note that in IDC)
+        const bool fz = fpcr & FZ;
+        for (const u64 value : {u64(1), u64(0x000FFFFFFFFFFFFF)}) {
+            check(value, 0, fz ? Z : 0, fz ? 0 : IXC, fpcr);
+            check(value | u64(1) << 63, 0, 0, fz ? 0 : IXC, fpcr);
+        }
+    }
+
+    // Every exponent, against the definition
+    for (u64 exponent = 1; exponent < 0x7FF; exponent++) {
+        for (int i = 0; i <= 52; i++) {
+            const u64 fraction = RandInt<u64>(0, (u64(1) << 52) - 1) >> i << i;  // whole numbers too
+            const bool negative = RandInt<u32>(0, 1);
+            const u64 mantissa = fraction | u64(1) << 52;
+            const int shift = static_cast<int>(exponent) - 1023 - 52;
+            const u64 low = shift >= 64 || shift <= -64 ? 0 : shift >= 0 ? mantissa << shift : mantissa >> -shift;  // modulo 2^64
+            const bool is_fraction = shift < 0 && (shift <= -64 || (mantissa & ((u64(1) << -shift) - 1)) != 0);
+            const bool fits = shift < 0 && low <= (negative ? 0x80000000 : 0x7FFFFFFF);
+            check(u64(negative) << 63 | exponent << 52 | fraction, static_cast<u32>(negative ? 0 - low : low), fits && !is_fraction ? Z : 0, !fits ? IOC : is_fraction ? IXC : 0, 0);
         }
     }
 }

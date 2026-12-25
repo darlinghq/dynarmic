@@ -616,6 +616,39 @@ void EmitIR<IR::Opcode::FPDoubleToFixedS16>(oaknut::CodeGenerator& code, EmitCon
 }
 
 template<>
+void EmitIR<IR::Opcode::FPDoubleToInt32Modulo>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    auto Wresult = ctx.reg_alloc.WriteW(inst);
+    auto Dvalue = ctx.reg_alloc.ReadD(args[0]);
+    RegAlloc::Realize(Wresult, Dvalue);
+    ctx.fpsr.Load();
+    ctx.reg_alloc.SpillFlags();
+
+    // Not every host has fjcvtzs. fcvtzs raises the same; what does not fit an int32 is made from the number's own bits.
+    oaknut::Label left, sign, end;
+    code.FCVTZS(Wresult, Dvalue);
+    code.FMOV(Xscratch0, Dvalue);
+    code.UBFX(Xscratch1, Xscratch0, 52, 11);
+    code.CMP(Wscratch1, 1023 + 31);
+    code.B(LO, end);
+    code.UBFX(Xscratch0, Xscratch0, 0, 52);
+    code.ORR(Xscratch0, Xscratch0, u64(1) << 52);
+    code.SUBS(Wscratch1, Wscratch1, 1023 + 52);
+    code.B(HS, left);
+    code.NEG(Wscratch1, Wscratch1);  // 1 to 21
+    code.LSR(Xscratch0, Xscratch0, Xscratch1);
+    code.B(sign);
+    code.l(left);
+    code.CMP(Wscratch1, 32);
+    code.LSL(Xscratch0, Xscratch0, Xscratch1);
+    code.CSEL(Xscratch0, Xscratch0, XZR, LO);  // else a multiple of 2^32, infinity or NaN
+    code.l(sign);
+    code.FCMP(Dvalue, 0);
+    code.CNEG(Wresult, Wscratch0, MI);
+    code.l(end);
+}
+
+template<>
 void EmitIR<IR::Opcode::FPDoubleToFixedS32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     EmitToFixed<64, 32, true>(code, ctx, inst);
 }
