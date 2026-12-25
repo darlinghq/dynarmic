@@ -118,6 +118,7 @@ public:
     }
 
     size_t size() const { return entries.size() + overflow.size(); }
+    void reserve(size_t n) { entries.reserve(n); }
     size_t static_size() const { return static_n; }
     size_t MemoryBytes() const { return entries.capacity() * sizeof(Entry) + overflow.bucket_count() * 32 + callbacks.capacity() * 8; }
 

@@ -8,9 +8,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dynarmic/interface/A64/config.h"
@@ -76,6 +78,29 @@ public:
     static std::size_t SavePersistentCache(SharedCode& shared, const std::string& path,
                                            const std::uint8_t cache_uuid[16], std::uint64_t build_id,
                                            std::uint64_t cache_lo, std::uint64_t cache_hi);
+    /// Image cache: translations of guest code that comes from files, reused by later processes. ranges are sorted,
+    /// disjoint [lo, hi) guest address ranges; the persistable blocks with a guest PC in one of them are written to f
+    /// at its current position (blocks loaded by LoadImageCache that were neither activated nor invalidated
+    /// included). The file holds key and build_id and is only loaded with the same ones, by a Jit with the same
+    /// configuration and host CPU features. Returns the bytes written, 0 when nothing was written.
+    static std::size_t SaveImageCache(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id,
+                                      const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
+    /// Loads a file written by SaveImageCache into a shared cache that has not translated anything yet. None of the
+    /// loaded blocks runs before ActivateCachedRange covers its guest code. Returns the blocks loaded, 0 when the file
+    /// does not fit (other key, build or configuration, damaged), in which case the cache is unchanged.
+    static std::size_t LoadImageCache(SharedCode& shared, const std::uint8_t* data, std::size_t size,
+                                      const std::uint8_t key[16], std::uint64_t build_id);
+    /// Makes the loaded blocks whose guest code lies in [lo, hi) available: each is used, instead of a translation,
+    /// when its location is first looked up. The caller guarantees that this memory holds the same code as when the
+    /// file was saved. Returns the blocks made available. Invalidating memory withdraws the available blocks in it;
+    /// loaded blocks not made available yet are not affected (they are not in use): the caller drops them with
+    /// DiscardCachedRange when other code takes the place of the code they were made from.
+    static std::size_t ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// Drops the loaded blocks whose guest code overlaps [lo, hi) and that are not in use yet: they are neither used
+    /// nor saved any more.
+    static void DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// Persistable blocks translated since the shared cache was created, loaded or reset.
+    static std::uint64_t ImageCacheGrowth(SharedCode& shared);
     /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one
     /// set is not safe to load under another: a persistent cache's key holds them.
     static std::uint64_t HostFeatures();
