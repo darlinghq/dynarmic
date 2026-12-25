@@ -284,9 +284,16 @@ protected:
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
     void FindUnreadFlags(A64EmitContext& ctx);
-    bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored);
+    bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched = false);
     bool FlagsReadAt(u64 pc);
-    bool FlagsUnreadAt(u64 pc, int budget, int depth);
+    // What a ret says about flags that were set before it: nothing by itself. Those of a function that restores a frame are of
+    // no use to its caller, nor, in code that was checked for it, those of one that branched on a condition since and then did
+    // something for the caller (Worked; see FlagsUnreadAt). Called: set before the call of the function; its ret says so
+    // (flags_returned), as the code after the call decides then
+    enum class FlagsPath { Straight, Branched, Worked, Called };
+    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
+    bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
+    bool flags_returned = false;
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
 #define OPCODE(...)
 #define A32OPC(...)
@@ -340,6 +347,7 @@ protected:
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
     // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
+    void FindComputedAtUse(A64EmitContext& ctx);
     void FoldAddresses(A64EmitContext& ctx);
     void FoldedFaultAdjust(u64 rip, FakeCall& fc);
     void GenFoldedFixups();

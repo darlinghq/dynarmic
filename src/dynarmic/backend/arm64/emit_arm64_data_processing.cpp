@@ -1392,10 +1392,24 @@ void EmitIR<IR::Opcode::CountLeadingZeros32>(oaknut::CodeGenerator& code, EmitCo
 }
 
 template<>
+void EmitIR<IR::Opcode::ReverseBits32>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    EmitTwoOp<32>(
+        code, ctx, inst,
+        [&](auto& Wresult, auto& Woperand) { code.RBIT(Wresult, Woperand); });
+}
+
+template<>
 void EmitIR<IR::Opcode::CountLeadingZeros64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
     EmitTwoOp<64>(
         code, ctx, inst,
         [&](auto& Xresult, auto& Xoperand) { code.CLZ(Xresult, Xoperand); });
+}
+
+template<>
+void EmitIR<IR::Opcode::ReverseBits64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    EmitTwoOp<64>(
+        code, ctx, inst,
+        [&](auto& Xresult, auto& Xoperand) { code.RBIT(Xresult, Xoperand); });
 }
 
 template<>

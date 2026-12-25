@@ -166,6 +166,8 @@ OPCODE(ByteReverseHalf,                                     U16,            U16 
 OPCODE(ByteReverseDual,                                     U64,            U64                                                             )
 OPCODE(CountLeadingZeros32,                                 U32,            U32                                                             )
 OPCODE(CountLeadingZeros64,                                 U64,            U64                                                             )
+OPCODE(ReverseBits32,                                       U32,            U32                                                             )
+OPCODE(ReverseBits64,                                       U64,            U64                                                             )
 OPCODE(ExtractRegister32,                                   U32,            U32,            U32,            U8                              )
 OPCODE(ExtractRegister64,                                   U64,            U64,            U64,            U8                              )
 OPCODE(ReplicateBit32,                                      U32,            U32,            U8                                              )

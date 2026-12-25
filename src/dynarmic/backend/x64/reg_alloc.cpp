@@ -273,12 +273,12 @@ RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vecto
         , hostloc_info(NonSpillHostLocCount + SpillCount)
         , code(code) {}
 
-RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
+RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
     for (size_t i = 0; i < inst->NumArgs(); i++) {
         const IR::Value arg = inst->GetArg(i);
         ret[i].value = arg;
-        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+        if (i != without && !arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
             const auto loc = ValueLocation(arg.GetInst());
             ASSERT_MSG(loc, "argument must already been defined");
             LocInfo(*loc).AddArgReference();
@@ -369,6 +369,7 @@ bool RegAlloc::IsPinned(HostLoc loc) const {
 
 void RegAlloc::FreePinned(const Xbyak::Reg64& reg) {
     const auto loc = static_cast<HostLoc>(reg.getIdx());
+    ForgetConstant(loc);
     if (!LocInfo(loc).HasLaterUses()) {
         return;
     }
@@ -391,6 +392,7 @@ bool RegAlloc::TakeResultHint(std::span<const HostLoc> desired_locations) {
 Xbyak::Reg64 RegAlloc::ResultGpr() {
     if (result_hint && !std::as_const(*this).LocInfo(*result_hint).HasLaterUses()) {
         const HostLoc loc = *std::exchange(result_hint, std::nullopt);
+        ForgetConstant(loc);
         LocInfo(loc).Overwrite();
         return HostLocToReg64(loc);
     }
@@ -419,9 +421,28 @@ Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
     return HostLocToXmm(ScratchImpl({&desired_location, 1}));
 }
 
+std::optional<std::pair<Xbyak::Reg64, s32>> RegAlloc::UseNearConstant(u64 value) {
+    for (size_t i = 0; i < constants.size(); i++) {
+        if (!constants[i]) {
+            continue;
+        }
+        const s64 disp = static_cast<s64>(value - *constants[i]);
+        const auto loc = static_cast<HostLoc>(i);
+        if (disp == static_cast<s32>(disp) && !std::as_const(*this).LocInfo(loc).IsScratch()) {
+            LocInfo(loc).ReadLock();
+            return std::pair{HostLocToReg64(loc), static_cast<s32>(disp)};
+        }
+    }
+    return std::nullopt;
+}
+
 HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
-        return LoadImmediate(use_value, ScratchImpl(desired_locations));
+        const HostLoc loc = LoadImmediate(use_value, ScratchImpl(desired_locations));
+        if (HostLocIsGPR(loc)) {
+            constants[static_cast<size_t>(loc)] = use_value.GetImmediateAsU64();
+        }
+        return loc;
     }
 
     const IR::Inst* use_inst = use_value.GetInst();
@@ -471,6 +492,7 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
     if (result_hint == current_location && desired_locations.data() == gpr_order.data() && !LocInfo(current_location).IsLocked() &&
         LocInfo(current_location).IsLastUse()) {
         result_hint.reset();
+        ForgetConstant(current_location);
         LocInfo(current_location).Overwrite();
         return current_location;
     }
@@ -482,6 +504,7 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
         } else {
             LocInfo(current_location).SetLastUse();
         }
+        ForgetConstant(current_location);
         LocInfo(current_location).WriteLock();
         return current_location;
     }
@@ -490,6 +513,7 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
     const HostLoc destination_location = hinted ? *std::exchange(result_hint, std::nullopt) : SelectARegister(desired_locations);
     MoveOutOfTheWay(destination_location);
     CopyToScratch(bit_width, destination_location, current_location);
+    ForgetConstant(destination_location);
     LocInfo(destination_location).WriteLock();
     return destination_location;
 }
@@ -497,11 +521,13 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
 HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
     if (TakeResultHint(desired_locations)) {
         const HostLoc location = *std::exchange(result_hint, std::nullopt);
+        ForgetConstant(location);
         LocInfo(location).WriteLock();
         return location;
     }
     const HostLoc location = SelectARegister(desired_locations);
     MoveOutOfTheWay(location);
+    ForgetConstant(location);
     LocInfo(location).WriteLock();
     return location;
 }
@@ -624,11 +650,13 @@ HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) co
     // Selects the best location out of the available locations.
     // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
 
-    std::partition(begin, allocated_locs, [this](auto loc) {
+    const auto empty_end = std::partition(begin, allocated_locs, [this](auto loc) {
         return this->LocInfo(loc).IsEmpty();
     });
 
-    return *begin;
+    // x86Sim: a constant is left alone as long as there is another one
+    const auto it = std::find_if(begin, empty_end, [this](auto loc) { return !HostLocIsGPR(loc) || !constants[static_cast<size_t>(loc)]; });
+    return it != empty_end ? *it : *begin;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
@@ -714,6 +742,7 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     }
 
     EmitMove(bit_width, to, from);
+    ForgetConstant(to);
 
     LocInfo(to) = std::exchange(LocInfo(from), {});
 }
@@ -740,6 +769,8 @@ void RegAlloc::Exchange(HostLoc a, HostLoc b) {
     }
 
     EmitExchange(a, b);
+    ForgetConstant(a);
+    ForgetConstant(b);
 
     std::swap(LocInfo(a), LocInfo(b));
 }

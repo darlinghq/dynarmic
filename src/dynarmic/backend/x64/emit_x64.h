@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <functional>
@@ -88,6 +89,20 @@ struct EmitContext {
         return std::nullopt;
     }
 
+    // x86Sim: the compare of a ccmp that runs on a condition of the host flags only (A64EmitX64::FindUnreadFlags). Where it
+    // does not run, the flags are left as they are, or as one of these instructions sets them
+    struct ConditionalCompare {
+        enum class Otherwise : u8 { AsIs, Equal, Above, Below };
+        const IR::Inst* compare;
+        int cc;
+        Otherwise otherwise;
+    };
+    std::vector<ConditionalCompare> conditional_compares;
+    const ConditionalCompare* ConditionalCompareOf(const IR::Inst* i) const {
+        const auto it = std::find_if(conditional_compares.begin(), conditional_compares.end(), [i](const auto& c) { return c.compare == i; });
+        return it == conditional_compares.end() ? nullptr : &*it;
+    }
+
     // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The
     // add emits nothing (its value is base's register) and each access is [base + imm] (A64EmitX64::FoldAddresses).
     std::vector<std::pair<const IR::Inst*, s32>> folded_adds;
@@ -103,6 +118,21 @@ struct EmitContext {
         }
         return 0;
     }
+    // x86Sim: values that emit nothing where they stand, because the one instruction that uses them computes them: a shift by 1
+    // to 3 for an lea or an address (a + b * 8), the reversed bits a CountLeadingZeros is of (A64EmitX64::FindComputedAtUse), and
+    // the Add64(base, index) that is the address of a plain fastmem access (FoldAddresses)
+    std::vector<const IR::Inst*> computed_at_use;
+    bool ComputedAtUse(const IR::Value& v) const {
+        return !computed_at_use.empty() && !v.IsImmediate() && std::find(computed_at_use.begin(), computed_at_use.end(), v.GetInst()) != computed_at_use.end();
+    }
+    /// Whether the accesses of the block may have an address of several parts (the condition of FoldAddresses)
+    bool folds_addresses = false;
+    struct Sum {
+        Xbyak::Reg64 base;
+        Xbyak::RegExp address;
+    };
+    /// The operands of an Add of two values, for the instruction being emitted
+    Sum UseSum(IR::Inst* add);
     // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
     // and moves keep all 64 bits). A read of a pinned guest register is that register itself, upper half and all.
     std::uint32_t pinned_guest_regs = 0;
@@ -127,6 +157,7 @@ struct EmitContext {
         case IR::Opcode::Not32:
         case IR::Opcode::Mul32:
         case IR::Opcode::CountLeadingZeros32:
+        case IR::Opcode::ReverseBits32:
         case IR::Opcode::MostSignificantWord:
         case IR::Opcode::SignExtendByteToWord:
         case IR::Opcode::SignExtendHalfToWord:
