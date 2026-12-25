@@ -126,6 +126,9 @@ public:
     static std::size_t LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id);
     /// Persistable blocks translated since the shared cache was created, loaded or reset.
     static std::uint64_t ImageCacheGrowth(SharedCode& shared);
+    /// Of the blocks SaveImageCache would save for these ranges, those translated since the cache was last loaded or saved
+    /// (or created). Code outside of every range, as that of a trampoline, is translated by each process again.
+    static std::uint64_t ImageCacheGrowth(SharedCode& shared, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one
     /// set is not safe to load under another: a persistent cache's key holds them.
     static std::uint64_t HostFeatures();

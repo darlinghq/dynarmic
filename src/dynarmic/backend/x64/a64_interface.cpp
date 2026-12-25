@@ -320,6 +320,11 @@ std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {
     return shared.emitter.ImageCacheGrowth();
 }
 
+std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ImageCacheGrowth(ranges);
+}
+
 std::uint64_t Jit::HostFeatures() {
     return static_cast<std::uint64_t>(GetHostFeatures());
 }
