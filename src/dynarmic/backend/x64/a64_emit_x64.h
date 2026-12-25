@@ -113,6 +113,8 @@ public:
     size_t ActivateCachedRange(u64 lo, u64 hi);
     /// The armed loaded block for location, registered now; nullptr when there is none. Not while emitting.
     CodePtr ActivateCachedBlock(IR::LocationDescriptor location);
+    /// Some loaded blocks wait for their first lookup (a hint without the lock: ActivateCachedBlock decides)
+    bool HasArmedCachedBlocks() const { return __atomic_load_n(&cached_armed, __ATOMIC_RELAXED) != 0; }
     void DiscardCachedRange(u64 lo, u64 hi);
     /// Persistable blocks translated since the cache was created or last emptied.
     u64 ImageCacheGrowth() const { return image_cache_growth; }

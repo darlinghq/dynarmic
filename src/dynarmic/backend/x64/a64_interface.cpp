@@ -722,6 +722,7 @@ private:
         // other threads can still LookupBlock/Emit. A concurrent Invalidate bumps invalidate_gen; if it
         // changed while we translated, discard the IR and retry (the map may already have a fresh block).
         std::unique_lock lock{shared->mutex(), std::defer_lock};
+        bool interp_decided = false;  // tiered translation: WantInterpret counts each lookup once
         // x86Sim Speed 8: FastDispatch first (re-entry from the run loop after native calls: ~15% of Preferences went
         // to the lf_map path), then the lock-free map, then the locked path. Entries are only ever written with the
         // shared mutex held, which every invalidation also holds: a thread that invalidated code it just wrote can
@@ -803,9 +804,13 @@ private:
                 return ep;
             }
             // x86Sim: tiered translation: not translated (the lock-free map just missed): a cold block runs in the
-            // interpreter (InterpThunk, through the stub). No lock: the counts are this thread's.
-            if (conf.interpret_threshold && WantInterpret(current_location, true)) {
-                return InterpStub();
+            // interpreter (InterpThunk, through the stub). No lock: the counts are this thread's. While loaded
+            // image-cache blocks wait for activation, the locked path below decides, after ActivateCachedBlock.
+            if (conf.interpret_threshold && !emitter.HasArmedCachedBlocks()) {
+                interp_decided = true;
+                if (WantInterpret(current_location, true)) {
+                    return InterpStub();
+                }
             }
         }
         for (;;) {
@@ -828,6 +833,14 @@ private:
                 if (const CodePtr ep = emitter.ActivateCachedBlock(current_location)) {
                     shared->stats.blocks++;
                     return ep;
+                }
+                // Not loaded either: a cold block runs in the interpreter (see the lock-free path above).
+                if (conf.interpret_threshold && !interp_decided) {
+                    interp_decided = true;
+                    if (WantInterpret(current_location, true)) {
+                        lock.unlock();
+                        return InterpStub();
+                    }
                 }
             }
             const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
