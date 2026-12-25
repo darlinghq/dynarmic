@@ -2418,6 +2418,10 @@ U16 IREmitter::FPToFixedS16(const U16U32U64& a, size_t fbits, FP::RoundingMode r
     }
 }
 
+U32 IREmitter::FPDoubleToInt32Modulo(const U64& a) {
+    return Inst<U32>(Opcode::FPDoubleToInt32Modulo, a);
+}
+
 U32 IREmitter::FPToFixedS32(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding) {
     ASSERT(fbits <= 32);
 

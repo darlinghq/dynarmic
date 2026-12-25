@@ -356,6 +356,7 @@ public:
     U16 FPSingleToHalf(const U32& a, FP::RoundingMode rounding);
     U64 FPSingleToDouble(const U32& a, FP::RoundingMode rounding);
     U16 FPToFixedS16(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+    U32 FPDoubleToInt32Modulo(const U64& a);
     U32 FPToFixedS32(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
     U64 FPToFixedS64(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
     U16 FPToFixedU16(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
