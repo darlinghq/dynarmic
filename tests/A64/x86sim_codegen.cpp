@@ -224,6 +224,38 @@ TEST_CASE("x86Sim: a fault of an access whose address has several parts", "[a64]
     }
 }
 
+TEST_CASE("x86Sim: a load that faults leaves the register it loads alone", "[a64][x86sim]") {
+    Phone phone;
+    static constexpr std::array<u32, 4> to{0, 8, 19, 2};  // pinned, pinned, pinned, not
+    for (const u32 t : to) {
+        phone.env.code.insert(phone.env.code.end(), {
+            0x58000800 | t,            // ldr xt, #256 (a literal)
+            kSvc,
+            0xD2820011,                // mov x17, #0x1000
+            0xF9400800 | 17 << 5 | t,  // ldr xt, [x17, #16]
+            kSvc,
+        });
+    }
+    phone.Start();
+    for (size_t i = 0; i < to.size(); i++) {
+        for (const bool literal : {true, false}) {
+            CAPTURE(to[i], literal);
+            for (u64 r = 0; r < 31; r++) {
+                phone.jit->SetRegister(r, 0x2000'0000'0000 + r * 0x10010);
+            }
+            std::array<u64, 32> regs = phone.env.Registers();
+            const u64 pc = kCode + (i * 5 + (literal ? 0 : 2)) * 4;
+            const u64 address = literal ? pc + 256 : 0x1010;
+            regs[17] = literal ? regs[17] : 0x1000;
+            phone.Run(pc);
+            REQUIRE(phone.env.accesses.size() == 1);
+            CHECK(phone.env.accesses[0].address == address);
+            CHECK(phone.env.accesses[0].regs == regs);
+            CHECK(phone.jit->GetRegister(to[i]) == Env::At(address));
+        }
+    }
+}
+
 TEST_CASE("x86Sim: loads near a constant that a register holds", "[a64][x86sim]") {
     Phone phone;
     // adrp into a pinned register and into another, loads from it, a new value for it, and another load
