@@ -117,6 +117,14 @@ public:
     void SwitchMxcsrOnEntry();
     /// Code emitter: Makes saved host MXCSR the current MXCSR
     void SwitchMxcsrOnExit();
+    /// Code emitter: Inside a run of translated code, saves guest MXCSR and makes the host's the current one, for a
+    /// call of host code that returns (unlike SwitchMxcsrOnExit, the guest calls pushed so far stay). Host code must
+    /// not run with the guest's rounding and flush-to-zero modes, nor leave its exception flags in the guest's FPSR.
+    /// @param pushed bytes pushed on the stack since the block or dispatcher was entered
+    /// @note clobbers rax
+    void SwitchToHostMxcsr(u32 pushed = 0);
+    /// Code emitter: The way back from SwitchToHostMxcsr
+    void SwitchToGuestMxcsr();
     /// Code emitter: Enter standard ASIMD MXCSR region
     void EnterStandardASIMD();
     /// Code emitter: Leave standard ASIMD MXCSR region
@@ -126,7 +134,8 @@ public:
     void UpdateTicks();
     /// Code emitter: Performs a block lookup based on current state
     /// @note this clobbers ABI caller-save registers
-    void LookupBlock();
+    /// @param pushed bytes the caller has pushed on the stack
+    void LookupBlock(u32 pushed = 0);
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);

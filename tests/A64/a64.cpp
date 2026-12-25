@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <xmmintrin.h>
+
 #include <boost/variant/get.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
@@ -2724,4 +2726,45 @@ TEST_CASE("A64: SQABS", "[a64]") {
     CHECK(FP::FPSR{(uint32_t)jit.GetRegister(12)}.QC() == 0);
     CHECK(jit.GetVector(13) == Vector{0x763E4B7043BC0AC5, 0x5FDD5D671D399E2});
     CHECK(FP::FPSR{(uint32_t)jit.GetRegister(13)}.QC() == 0);
+}
+
+TEST_CASE("A64: host code called from translated code does not use the guest's FP state", "[a64]") {
+    class HostFpTestEnv final : public A64TestEnv {
+    public:
+        static void InexactHostOperation() {
+            volatile float one = 1, three = 3;
+            volatile float third = one / three;
+            (void)third;
+        }
+        std::optional<std::uint32_t> MemoryReadCode(u64 vaddr) override {
+            InexactHostOperation();  // as hash table growth in the translator is
+            return A64TestEnv::MemoryReadCode(vaddr);
+        }
+        void CallSVC(std::uint32_t) override {
+            control_in_svc = _mm_getcsr() & ~0x3fu;
+            InexactHostOperation();
+        }
+        u32 control_in_svc = 0;
+    } env;
+
+    A64::Jit jit{A64::UserConfig{&env}};
+
+    env.code_mem = {
+        0xD51B443F,  // MSR FPSR, XZR
+        0x14000001,  // B next: the translator runs
+        0xD53B4420,  // MRS X0, FPSR
+        0xD4000001,  // SVC #0
+        0xD53B4421,  // MRS X1, FPSR
+        0x14000000,  // B .
+    };
+    jit.SetPC(0);
+    jit.SetFpcr(0x03C00000);  // DN, FZ, round towards zero
+
+    const u32 host_control = _mm_getcsr() & ~0x3fu;
+    env.ticks_left = 16;
+    jit.Run();
+
+    CHECK(env.control_in_svc == host_control);
+    CHECK(jit.GetRegister(0) == 0);
+    CHECK(jit.GetRegister(1) == 0);
 }
