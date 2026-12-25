@@ -2797,7 +2797,7 @@ void A64EmitX64::GenTerminalHandlers() {
                 code.push(rdx);  // Perf 14: rdx (the entry) is caller-saved; rbp is a pinned guest register
                 code.sub(rsp, 8);
             }
-            code.LookupBlock();
+            code.LookupBlock(GetBlockFillsFastDispatch() ? 0 : 16);
             if (!GetBlockFillsFastDispatch()) {
                 code.add(rsp, 8);
                 code.pop(rdx);
@@ -2825,7 +2825,7 @@ void A64EmitX64::GenTerminalHandlers() {
         code.not_(rbx);
         code.push(rdx);
         code.sub(rsp, 8);
-        code.LookupBlock();
+        code.LookupBlock(16);
         code.add(rsp, 8);
         code.pop(rdx);
         code.mov(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)], rax);
@@ -3326,10 +3326,12 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
         const auto mfp = mcl::bit_cast<MemberFunctionPointer>(&A64::UserCallbacks::CallSVC);
         if ((mfp.ptr & 1) && mfp.adj == 0) {
             EmitPinnedStore();
+            code.SwitchToHostMxcsr();
             EmitMovAbs64(code.ABI_PARAM1, reinterpret_cast<u64>(conf.callbacks), RelocKind::CallbackThis);
             code.mov(code.ABI_PARAM2.cvt32(), imm);
             code.mov(rax, qword[code.ABI_PARAM1]);
             code.call(qword[rax + static_cast<u32>(mfp.ptr - 1)]);
+            code.SwitchToGuestMxcsr();
             EmitPinnedLoad();
             code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
             ctx.has_host_call = had_host_call;
@@ -3337,9 +3339,11 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
         }
     }
     EmitPinnedStore();
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::CallSVC>(conf.callbacks).EmitCall(code, [&](RegList param) {
         code.mov(param[0], imm);
     });
+    code.SwitchToGuestMxcsr();
     EmitPinnedLoad();
     // The kernel would have to execute ERET to get here, which would clear exclusive state.
     code.mov(code.byte[r15 + JSO(exclusive_state)], u8(0));
@@ -3356,10 +3360,12 @@ void A64EmitX64::EmitA64ExceptionRaised(A64EmitContext& ctx, IR::Inst* inst) {
     const u64 pc = args[0].GetImmediateU64();
     const u64 exception = args[1].GetImmediateU64();
     EmitPinnedStore();
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::ExceptionRaised>(conf.callbacks).EmitCall(code, [&](RegList param) {
         code.mov(param[0], pc);
         code.mov(param[1], exception);
     });
+    code.SwitchToGuestMxcsr();
     EmitPinnedLoad();
 }
 
@@ -3369,7 +3375,9 @@ void A64EmitX64::EmitA64DataCacheOperationRaised(A64EmitContext& ctx, IR::Inst* 
     ctx.reg_alloc.HostCall(nullptr, {}, args[1], args[2]);
     ctx.reg_alloc.FreeAllPinned();
     EmitPinnedStore();
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::DataCacheOperationRaised>(conf.callbacks).EmitCall(code);
+    code.SwitchToGuestMxcsr();
     EmitPinnedLoad();
 }
 
@@ -3379,7 +3387,9 @@ void A64EmitX64::EmitA64InstructionCacheOperationRaised(A64EmitContext& ctx, IR:
     ctx.reg_alloc.HostCall(nullptr, {}, args[0], args[1]);
     ctx.reg_alloc.FreeAllPinned();
     EmitPinnedStore();
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::InstructionCacheOperationRaised>(conf.callbacks).EmitCall(code);
+    code.SwitchToGuestMxcsr();
     EmitPinnedLoad();
 }
 
@@ -3412,7 +3422,9 @@ void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, I
     ctx.reg_alloc.HostCall(nullptr);
     ctx.reg_alloc.FreeAllPinned();
     EmitPinnedStore();
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(conf.callbacks).EmitCall(code);
+    code.SwitchToGuestMxcsr();
     EmitPinnedLoad();
 }
 
@@ -3436,7 +3448,9 @@ void A64EmitX64::EmitA64GetCNTPCT(A64EmitContext& ctx, IR::Inst* inst) {
     if (!conf.wall_clock_cntpct) {
         code.UpdateTicks();
     }
+    code.SwitchToHostMxcsr();
     Devirtualize<&A64::UserCallbacks::GetCNTPCT>(conf.callbacks).EmitCall(code);
+    code.SwitchToGuestMxcsr();
 }
 
 void A64EmitX64::EmitA64GetCTR(A64EmitContext& ctx, IR::Inst* inst) {

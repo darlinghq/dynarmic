@@ -638,25 +638,25 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[0] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller);
+    jne(return_to_caller, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller);
+        jng(return_to_caller, T_NEAR);
     }
-    cb.LookupBlock->EmitCall(*this);
+    LookupBlock();
     jmp(ABI_RETURN);
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller_mxcsr_already_exited);
+    jne(return_to_caller_mxcsr_already_exited, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller_mxcsr_already_exited);
+        jng(return_to_caller_mxcsr_already_exited, T_NEAR);
     }
+    cb.LookupBlock->EmitCall(*this);  // still with the host's MXCSR
     SwitchMxcsrOnEntry();
-    cb.LookupBlock->EmitCall(*this);
     jmp(ABI_RETURN);
 
     align();
@@ -709,6 +709,21 @@ void BlockOfCode::SwitchMxcsrOnExit() {
     ldmxcsr(dword[rsp + (cb.host_call_stack ? kCallStackHeader : 0) + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
 }
 
+void BlockOfCode::SwitchToHostMxcsr(u32 pushed) {
+    stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
+    if (cb.host_call_stack) {
+        // The stack pointer moves with the guest's calls; the saved value stays above the base of that stack.
+        mov(rax, qword[r15 + jsi.offsetof_call_stack_base]);
+        ldmxcsr(dword[rax + kCallStackHeader + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    } else {
+        ldmxcsr(dword[rsp + pushed + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    }
+}
+
+void BlockOfCode::SwitchToGuestMxcsr() {
+    ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
+}
+
 void BlockOfCode::EnterStandardASIMD() {
     stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
     ldmxcsr(dword[r15 + jsi.offsetof_asimd_MXCSR]);
@@ -734,8 +749,10 @@ void BlockOfCode::UpdateTicks() {
     mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], ABI_RETURN);
 }
 
-void BlockOfCode::LookupBlock() {
+void BlockOfCode::LookupBlock(u32 pushed) {
+    SwitchToHostMxcsr(pushed);
     cb.LookupBlock->EmitCall(*this);
+    SwitchToGuestMxcsr();
 }
 
 void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
