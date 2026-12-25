@@ -363,6 +363,8 @@ struct UserConfig {
 
     /// x86Sim: conditional branches become side exits, up to this many per block (A64::TranslationOptions::max_side_exits)
     std::size_t max_side_exits = 0;
+    /// Side exits only for branches to a later address than the block's start (A64::TranslationOptions)
+    bool side_exits_forward_only = false;
 
     /// x86Sim: tiered translation: a block runs in the interpreter (backend/x64/a64_interp.h) its first this many
     /// times and is translated after that (0: always translated)

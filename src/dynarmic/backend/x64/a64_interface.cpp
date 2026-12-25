@@ -872,6 +872,7 @@ private:
             topts.memory_read_code = get_code;
             topts.fuse_svc_ret = conf.fuse_svc_ret;
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
+            topts.side_exits_forward_only = conf.side_exits_forward_only;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
             Optimization::PolyfillPass(ir_block, polyfill_options);

@@ -54,6 +54,9 @@ struct TranslationOptions {
     /// on with the next instruction, up to this many per block (0: every conditional branch ends the block). Fewer,
     /// larger blocks: each block's fixed cost (lookup, map inserts, prologue, link patching) is paid less often.
     size_t max_side_exits = 0;
+    /// Only conditional branches to a later address than the block's start become side exits. A loop's branch back
+    /// ends its block, so the loop body is one block linked to itself, with the branch on the host flags.
+    bool side_exits_forward_only = false;
     /// x86Sim: a block never runs into this PC (its own block is special: the inline objc_msgSend probe)
     u64 side_exit_stop_pc = 0;
 };
