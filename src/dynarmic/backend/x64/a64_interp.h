@@ -24,6 +24,7 @@ struct A64JitState;
 enum class InterpStop {
     Branch,       // the block ended with a branch (or ran max_insns instructions); pc is where execution goes on
     Unsupported,  // pc is an instruction this interpreter does not run: translate from there
+    Halted,       // a memory callback halted with MemoryAbort: pc is the instruction that made the access
 };
 
 /// Runs guest instructions from st.pc until the first branch (included) or an instruction it does not support.

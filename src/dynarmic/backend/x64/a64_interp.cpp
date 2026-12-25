@@ -8,6 +8,7 @@
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/interface/A64/config.h"
+#include "dynarmic/interface/halt_reason.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -143,13 +144,23 @@ struct Interp {
         return v << shift;
     }
 
+    // A callback that cannot do an access may report it by halting with MemoryAbort (check_halt_on_memory_access
+    // embedders): the instruction stops there, before it commits a register, with pc still at it, as translated code
+    // does. Only stores of a pair before the faulting one have been done.
+    struct Abort {};
+    void CheckAbort() const {
+        if (s.halt_reason & static_cast<u32>(HaltReason::MemoryAbort)) throw Abort{};
+    }
     u64 Read(u64 a, unsigned bytes) {
+        u64 v;
         switch (bytes) {
-        case 1: return cb->MemoryRead8(a);
-        case 2: return cb->MemoryRead16(a);
-        case 4: return cb->MemoryRead32(a);
-        default: return cb->MemoryRead64(a);
+        case 1: v = cb->MemoryRead8(a); break;
+        case 2: v = cb->MemoryRead16(a); break;
+        case 4: v = cb->MemoryRead32(a); break;
+        default: v = cb->MemoryRead64(a); break;
         }
+        CheckAbort();
+        return v;
     }
     void Write(u64 a, unsigned bytes, u64 v) {
         switch (bytes) {
@@ -158,6 +169,7 @@ struct Interp {
         case 4: cb->MemoryWrite32(a, static_cast<u32>(v)); break;
         default: cb->MemoryWrite64(a, v); break;
         }
+        CheckAbort();
     }
 
     // One register of a load/store: integer (V=0) or FP/SIMD (V=1) of `bytes` bytes. Loads read into lo/hi first.
@@ -168,6 +180,7 @@ struct Interp {
         Val v;
         if (bytes == 16) {
             const auto q = cb->MemoryRead128(a);
+            CheckAbort();
             v.lo = q[0];
             v.hi = q[1];
         } else {
@@ -179,6 +192,7 @@ struct Interp {
         if (vec) {
             if (bytes == 16) {
                 cb->MemoryWrite128(a, A64::Vector{s.vec[2 * t], s.vec[2 * t + 1]});
+                CheckAbort();
             } else {
                 Write(a, bytes, s.vec[2 * t]);
             }
@@ -618,7 +632,11 @@ InterpStop InterpretBlock(A64JitState& st, A64::UserCallbacks* cb, size_t max_in
         if (!word) return InterpStop::Unsupported;
         u64 next;
         bool branch;
-        if (!in.Step(*word, pc, next, branch)) return InterpStop::Unsupported;
+        try {
+            if (!in.Step(*word, pc, next, branch)) return InterpStop::Unsupported;
+        } catch (const Interp::Abort&) {
+            return InterpStop::Halted;
+        }
         st.pc = next;
         executed++;
         if (branch) return InterpStop::Branch;
