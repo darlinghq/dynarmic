@@ -158,6 +158,8 @@ private:
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
     bool* host_call_flag = nullptr;
+    /// HostCall is clearing the caller-saved registers: a value spilled there does not go to another one of them
+    bool in_host_call = false;
 
     HostLoc SelectARegister(const std::vector<HostLoc>& desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
