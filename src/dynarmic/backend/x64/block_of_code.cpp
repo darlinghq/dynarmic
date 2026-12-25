@@ -111,6 +111,9 @@ namespace {
 constexpr size_t CONSTANT_POOL_SIZE = 2 * 1024 * 1024;
 constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;
 
+// The image area the BlockOfCode being constructed by this thread wants below its code cache
+thread_local size_t next_image_area_size = 0;
+
 class CustomXbyakAllocator : public Xbyak::Allocator {
 public:
 #ifdef _WIN32
@@ -157,7 +160,18 @@ public:
         if (p == MAP_FAILED) {
             room = BlockOfCode::kRoomAfterCode;
             size += room;
-            p = mmap(nullptr, size, PROT_READ | PROT_WRITE, mode, -1, 0);
+            // Where the image area fits below: the whole range is looked for, and its lower part left free for the
+            // constructor, which maps the area there.
+            if (const size_t below = next_image_area_size) {
+                p = mmap(nullptr, below + size, PROT_NONE, mode | MAP_NORESERVE, -1, 0);
+                if (p != MAP_FAILED) {
+                    munmap(p, below);
+                    p = mmap(static_cast<uint8_t*>(p) + below, size, PROT_READ | PROT_WRITE, mode | MAP_FIXED, -1, 0);
+                }
+            }
+            if (p == MAP_FAILED) {
+                p = mmap(nullptr, size, PROT_READ | PROT_WRITE, mode, -1, 0);
+            }
         }
         if (p == MAP_FAILED) {
             throw Xbyak::Error(Xbyak::ERR_CANT_ALLOC);
@@ -293,7 +307,7 @@ bool IsUnderRosetta() {
 
 BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp,
                          size_t image_area_size)
-        : Xbyak::CodeGenerator(total_code_size, nullptr, &s_allocator)
+        : Xbyak::CodeGenerator((next_image_area_size = image_area_size & ~size_t(0xFFF), total_code_size), nullptr, &s_allocator)
         , cb(std::move(cb))
         , jsi(jsi)
         , main_top(top_)
