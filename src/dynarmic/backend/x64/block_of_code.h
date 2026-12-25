@@ -147,7 +147,9 @@ public:
             *call_flag = true;
         }
 
-        if (distance >= 0x0000000080000000ULL && distance < 0xFFFFFFFF80000000ULL) {
+        // In the prelude always the longer form: its layout must not depend on how far the host library is, or another
+        // process could not use the blocks saved by this one.
+        if (!prelude_complete || (distance >= 0x0000000080000000ULL && distance < 0xFFFFFFFF80000000ULL)) {
             // Far call
             mov(rax, address);
             call(rax);

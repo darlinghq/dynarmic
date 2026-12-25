@@ -440,6 +440,8 @@ size_t BlockOfCode::OverflowUsed() const {
 
 void BlockOfCode::PreludeComplete() {
     prelude_complete = true;
+    // The distance of a link from here tells its alignment (LoadImageCache)
+    align(64);
     code_begin = getCurr();
     constant_pool.MarkPrelude();
     ClearCache();
