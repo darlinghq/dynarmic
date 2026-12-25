@@ -114,7 +114,13 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenTerminalHandlers();
+    if (code.ImageAreaBase()) {
+        GenImageSlots();
+    }
     code.PreludeComplete();
+    if (code.ImageAreaBase()) {
+        code.GetConstantPool().SetSliceBase(code.GetConstantPoolTotalBytes() / 2);
+    }
     ClearFastDispatchTable();
 
     exception_handler.SetFastmemCallback([this](u64 rip_) {
@@ -209,7 +215,9 @@ std::optional<u64> A64EmitX64::StaticImageBlockAt(u64 off) {
     return std::nullopt;
 }
 
-A64EmitX64::~A64EmitX64() = default;
+A64EmitX64::~A64EmitX64() {
+    UnloadImageRegions();
+}
 
 namespace {
 // x86Sim Speed 18: direct successors of a block (static AOT discovery follows them).
@@ -689,14 +697,46 @@ struct FastmemPersist {
 
 }  // namespace
 
+// Code in the image area runs in every process at the same distance from the prelude but not at the same address, and
+// its pages are mapped from a file: instead of absolute host addresses it loads values outside the cache from these
+// slots, and addresses code in the cache relative to rip.
+void A64EmitX64::GenImageSlots() {
+    code.align(8);
+    image_slots = code.getCurr<u64*>();
+    u64 values[static_cast<size_t>(RelocKind::Count)]{};
+    CurrentRelocBases(values);
+    for (u64 v : values) {
+        code.dq(v);
+    }
+}
+
 void A64EmitX64::EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind) {
     const u8* begin = static_cast<const u8*>(code.GetCodeBegin());
     const u8* at = code.getCurr<const u8*>();
+    if (!patching && image_slots && code.InImageArea(at)) {
+        switch (kind) {
+        case RelocKind::CodeBegin:
+        case RelocKind::ReturnFromRun:
+        case RelocKind::ForceReturn:
+        case RelocKind::TermFastDispatch:
+        case RelocKind::TermPopRSB:
+            code.lea(reg, code.ptr[code.rip + reinterpret_cast<const void*>(value)]);
+            return;
+        default:
+            if (value == image_slots[static_cast<size_t>(kind)]) {
+                code.mov(reg, code.qword[code.rip + static_cast<const void*>(&image_slots[static_cast<size_t>(kind)])]);
+                return;
+            }
+            break;
+        }
+    }
     // mov r64, imm64 is 10 bytes: REX.W + B8+r + imm64. Imm starts at +2.
     // Skip recording while patching an existing site (Unpatch/Patch); the original emit already has an entry.
     if (!patching && begin && at >= begin) {
         const u32 imm_off = static_cast<u32>(at - begin) + 2;
         reloc_entries.push_back({imm_off, kind});
+    } else if (!patching && code.InImageArea(at)) {
+        image_relocs.emplace_back(reinterpret_cast<u64>(at) + 2, kind);
     }
     code.mov(reg, value);
 }
@@ -2094,6 +2134,8 @@ void A64EmitX64::ClearCache() {
     loaded_markers.shrink_to_fit();
     loaded_restarts.clear();
     loaded_restarts.shrink_to_fit();
+    UnloadImageRegions();
+    image_relocs.clear();
     reloc_entries.clear();
 }
 
@@ -2108,6 +2150,13 @@ std::optional<A64EmitX64::DoNotFastmemMarker> A64EmitX64::FindRecompileMarker(u6
             return DoNotFastmemMarker{IR::LocationDescriptor{it->block_desc}, it->inst};
         }
     }
+    if (const LoadedRegion* r = RegionAt(rip)) {
+        const u32 off = static_cast<u32>(rip - r->base);
+        const LoadedMarker* it = std::lower_bound(r->markers, r->markers + r->n_markers, off, [](const LoadedMarker& m, u32 o) { return m.site_off < o; });
+        if (it != r->markers + r->n_markers && it->site_off == off) {
+            return DoNotFastmemMarker{IR::LocationDescriptor{it->block_desc}, it->inst};
+        }
+    }
     return std::nullopt;
 }
 
@@ -2119,6 +2168,13 @@ std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> A64Emit
         const u32 off = static_cast<u32>(rip - loaded_sites_base);
         const auto it = std::lower_bound(loaded_restarts.begin(), loaded_restarts.end(), off, [](const LoadedRestart& r, u32 o) { return r.site_off < o; });
         if (it != loaded_restarts.end() && it->site_off == off) {
+            return std::make_pair(IR::LocationDescriptor{it->block_desc}, IR::LocationDescriptor{it->instruction_desc});
+        }
+    }
+    if (const LoadedRegion* r = RegionAt(rip)) {
+        const u32 off = static_cast<u32>(rip - r->base);
+        const LoadedRestart* it = std::lower_bound(r->restarts, r->restarts + r->n_restarts, off, [](const LoadedRestart& x, u32 o) { return x.site_off < o; });
+        if (it != r->restarts + r->n_restarts && it->site_off == off) {
             return std::make_pair(IR::LocationDescriptor{it->block_desc}, IR::LocationDescriptor{it->instruction_desc});
         }
     }
@@ -3349,6 +3405,19 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
         target_code_ptr = UnlinkedRsbTarget();
     }
     const CodePtr patch_location = code.getCurr();
+    const u8* const site = static_cast<const u8*>(patch_location);
+    if (conf.shared_translations && patching && site[1] == 0x8D) {
+        // A site in the image area: lea rcx, [rip + disp32] and a 3-byte nop, the 8 bytes after the opcode written
+        // at once (aligned like the imm64 of the other form)
+        const s64 disp = static_cast<s64>(reinterpret_cast<u64>(target_code_ptr) - (reinterpret_cast<u64>(site) + 7));
+        ASSERT(disp == static_cast<s32>(disp));
+        const u64 tail = 0x0D | (static_cast<u64>(static_cast<u32>(static_cast<s32>(disp))) << 8) | (u64{0x001F0F} << 40);
+        u64* word = reinterpret_cast<u64*>(reinterpret_cast<u64>(site) + 2);
+        if (__atomic_load_n(word, __ATOMIC_RELAXED) != tail) {
+            __atomic_store_n(word, tail, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     if (conf.shared_translations && patching) {
         // the imm64 is 8-byte aligned (PushRSBHelper): one atomic store; none when unchanged (x86Sim RAM 14: a mapped
         // AOT image page stays shared when a lazily registered block relinks the same target)
@@ -3366,7 +3435,15 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
                                      : (target_code_ptr == terminal_handler_fast_dispatch_hint)
                                            ? RelocKind::TermFastDispatch
                                            : RelocKind::CodeBegin;
-    EmitMovAbs64(code.rcx, reinterpret_cast<u64>(target_code_ptr), kind);
+    if (image_slots && code.InImageArea(site)) {
+        code.lea(code.rcx, code.ptr[code.rip + static_cast<const void*>(target_code_ptr)]);
+        code.db(0x0F);
+        code.db(0x1F);
+        code.db(0x00);
+        (void)kind;
+    } else {
+        EmitMovAbs64(code.rcx, reinterpret_cast<u64>(target_code_ptr), kind);
+    }
     code.EnsurePatchLocationSize(patch_location, 10);
     ASSERT(!conf.shared_translations || (code.getCurr<const u8*>() - static_cast<const u8*>(patch_location) == 10 && ((reinterpret_cast<u64>(patch_location) + 2) & 7) == 0));
 }

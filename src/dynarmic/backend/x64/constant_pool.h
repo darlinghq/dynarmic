@@ -38,6 +38,22 @@ public:
     /// x86Sim Speed 18: put the next new constant at this byte offset (never backwards).
     void SetInsertionOffset(size_t bytes) { if (bytes / align_size > insertion_point) insertion_point = bytes / align_size; }
 
+    /// The constants the prelude put in the pool: the same in every process of a build.
+    void MarkPrelude();
+    /// Slices (image regions, Jit::BeginImageRegion): constants of code that is saved and loaded on its own go to a
+    /// byte range of the pool of their own, so loading the code brings exactly its constants. Code emitted for the
+    /// slice reuses only the prelude's constants and the slice's; other code never reuses a slice's constants. The
+    /// code emitted outside slices uses the pool below `bytes` (SetSliceBase), slices the part above.
+    void SetSliceBase(size_t bytes);
+    size_t SliceBase() const { return slice_base * align_size; }
+    void BeginSlice(size_t offset_bytes, size_t size_bytes);
+    /// Bytes of the current slice in use.
+    size_t SliceUsed() const { return (insertion_point - slice_start) * align_size; }
+    void EndSlice();
+    bool InSlice() const { return in_slice; }
+    /// Copies a slice saved with its code back into the pool (the lookup of other code is not changed).
+    void RestoreSlice(size_t offset_bytes, const u8* data, size_t size_bytes);
+
 private:
     static constexpr size_t align_size = 16;  // bytes
 
@@ -55,6 +71,13 @@ private:
     BlockOfCode& code;
     std::span<ConstantT> pool;
     std::size_t insertion_point;
+    std::size_t prelude_point = 0;
+    std::size_t slice_base;    // entries below it: code outside slices
+    std::size_t limit;         // the current insertion point's end
+    bool in_slice = false;
+    std::size_t slice_start = 0;
+    std::size_t saved_point = 0;
+    tsl::robin_map<ConstantT, void*, ConstantHash> saved_info;
 };
 
 }  // namespace Dynarmic::Backend::X64

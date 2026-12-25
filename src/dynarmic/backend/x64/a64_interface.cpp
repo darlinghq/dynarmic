@@ -115,7 +115,8 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
 struct Jit::SharedCode final {
     explicit SharedCode(UserConfig conf_)
             : conf(conf_)
-            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf))
+            , block_of_code(GenRunCodeCallbacks(conf.callbacks, &LookupBlockThunk, nullptr, conf), JitStateInfo{A64JitState{}, static_cast<size_t>(A64JitState::kR15Bias)}, conf.code_cache_size, GenRCP(conf),
+                            conf.shared_translations ? std::min<size_t>(conf.image_area_size, size_t{1} << 30) : 0)
             , emitter(block_of_code, conf, nullptr)
             , polyfill_options(GenPolyfillOptions(block_of_code)) {
         emitter.shared_invalidate_gen = &invalidate_gen;
@@ -281,6 +282,37 @@ std::size_t Jit::ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::
 void Jit::DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
     std::unique_lock lock{shared.mutex()};
     shared.emitter.DiscardCachedRange(lo, hi);
+}
+
+void Jit::ImageAreaLayout(SharedCode& shared, std::uint64_t& area_size, std::uint64_t& pool_slice_begin, std::uint64_t& pool_end) {
+    auto& code = shared.block_of_code;
+    area_size = code.ImageAreaBase() ? code.ImageAreaSize() : 0;
+    pool_slice_begin = area_size ? code.GetConstantPool().SliceBase() : 0;
+    pool_end = area_size ? code.GetConstantPoolTotalBytes() : 0;
+}
+
+bool Jit::BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::uint64_t region_size, std::uint64_t pool_off, std::uint64_t pool_size) {
+    return shared.emitter.BeginImageRegion(region_off, region_size, pool_off, pool_size);
+}
+
+std::uint64_t Jit::ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used) {
+    std::unique_lock lock{shared.emitter.shared_mutex};
+    if (pool_used) {
+        *pool_used = shared.block_of_code.GetConstantPool().InSlice() ? shared.block_of_code.GetConstantPool().SliceUsed() : 0;
+    }
+    return shared.emitter.ImageRegionUsed();
+}
+
+std::size_t Jit::SaveImageRegion(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id) {
+    return shared.emitter.SaveImageRegion(f, key, build_id);
+}
+
+void Jit::EndImageRegion(SharedCode& shared) {
+    shared.emitter.EndImageRegion();
+}
+
+std::size_t Jit::LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id) {
+    return shared.emitter.LoadImageRegion(fd, offset, key, build_id);
 }
 
 std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {

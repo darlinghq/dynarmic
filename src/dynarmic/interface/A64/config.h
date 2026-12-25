@@ -345,6 +345,12 @@ struct UserConfig {
     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
+    /// Shared translations: address space reserved directly below the code cache for regions of translations that are
+    /// saved and loaded at fixed offsets (Jit::BeginImageRegion, Jit::LoadImageRegion), at the same distance from
+    /// the prelude in every process. 0: none. The cache's constant pool then keeps its upper half for the regions'
+    /// constants. At most 1 GiB, so that every region reaches the whole cache with 32-bit displacements.
+    size_t image_area_size = 0;
+
     /// x86Sim: the translation cache is shared by several Jits (one per thread) through Jit::MakeSharedCode.
     /// Emitted code then takes tpidr_el0/tpidrro_el0 and the exclusive monitor slot (processor_id) from the running
     /// Jit's state, the fast dispatch table and block links are updated with atomic stores, and code is never freed

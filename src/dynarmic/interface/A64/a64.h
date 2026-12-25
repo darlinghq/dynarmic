@@ -99,6 +99,31 @@ public:
     /// Drops the loaded blocks whose guest code overlaps [lo, hi) and that are not in use yet: they are neither used
     /// nor saved any more.
     static void DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// Image regions (UserConfig::image_area_size): translations made into a region at a fixed offset of the image area,
+    /// with their constants in a slice of the constant pool, are saved on their own and can be loaded by any process
+    /// with the same prelude layout, at any time and next to other regions (one per guest library, say).
+    /// The image area's size, and the byte range of the constant pool open to slices (0, 0, 0: no image area).
+    static void ImageAreaLayout(SharedCode& shared, std::uint64_t& area_size, std::uint64_t& pool_slice_begin, std::uint64_t& pool_end);
+    /// Emits the following translations (Pretranslate, PretranslateCollect) into [region_off, region_off + region_size)
+    /// of the image area, with new constants in [pool_off, pool_off + pool_size) of the pool. Drops every translation
+    /// the cache has. Only for a builder whose Jits do not run. False when the ranges do not fit.
+    static bool BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::uint64_t region_size,
+                                 std::uint64_t pool_off, std::uint64_t pool_size);
+    /// Bytes of the region in use (and of its pool slice, when pool_used is given).
+    static std::uint64_t ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used = nullptr);
+    /// Writes the region's persistable blocks to f, at its current position, which must be a multiple of the page size
+    /// (with key and build_id, checked on load). Returns the bytes written.
+    static std::size_t SaveImageRegion(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id);
+    /// Back to the cache's own code; the region's translations are dropped.
+    static void EndImageRegion(SharedCode& shared);
+    /// Loads the region file open as fd (from offset, a multiple of the page size, on) into its place in the image area while Jits on the cache may run: its code is
+    /// mapped from the file (read as it runs; the file must not change while it is mapped: replace it with a new one)
+    /// and its tables are used where they are mapped. Its blocks are used like those of LoadImageCache, once
+    /// ActivateCachedRange covers their guest code. fd may be closed afterwards. Returns the blocks loaded, 0 when the
+    /// file does not fit (other key, build, configuration or prelude layout, damaged, or its place, pool slice or guest
+    /// code taken by another region). The file's tables are trusted as far as its header allows: only load files of a
+    /// trusted origin.
+    static std::size_t LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id);
     /// Persistable blocks translated since the shared cache was created, loaded or reset.
     static std::uint64_t ImageCacheGrowth(SharedCode& shared);
     /// x86Sim: the host CPU features emitted code may use (Backend::X64::HostFeature bits). Code saved under one

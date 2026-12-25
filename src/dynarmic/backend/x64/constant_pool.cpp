@@ -5,7 +5,9 @@
 
 #include "dynarmic/backend/x64/constant_pool.h"
 
+#include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 #include <mcl/assert.hpp>
 
@@ -22,13 +24,56 @@ ConstantPool::ConstantPool(BlockOfCode& code, size_t size)
         // x86sim: the pool is carved from the freshly mapped code space in BlockOfCode's constructor, so it is already
         // zero; a memset touched all 2 MB in every process (only the used part, tens of KB, is ever written).
         reinterpret_cast<ConstantT*>(code.AllocateFromCodeSpace(size, false)), size / align_size);
+    slice_base = limit = pool.size();
+}
+
+void ConstantPool::MarkPrelude() {
+    prelude_point = insertion_point;
+}
+
+void ConstantPool::SetSliceBase(size_t bytes) {
+    ASSERT(!in_slice && bytes % align_size == 0 && bytes <= pool.size_bytes());
+    slice_base = limit = std::max(bytes / align_size, insertion_point);
+}
+
+void ConstantPool::BeginSlice(size_t offset_bytes, size_t size_bytes) {
+    ASSERT(!in_slice && offset_bytes % align_size == 0 && size_bytes % align_size == 0);
+    ASSERT(offset_bytes / align_size >= slice_base && (offset_bytes + size_bytes) / align_size <= pool.size());
+    saved_info = std::move(constant_info);
+    saved_point = insertion_point;
+    constant_info.clear();
+    for (size_t i = 0; i < prelude_point; i++) {
+        constant_info.insert({pool[i], &pool[i]});
+    }
+    insertion_point = slice_start = offset_bytes / align_size;
+    limit = (offset_bytes + size_bytes) / align_size;
+    in_slice = true;
+}
+
+void ConstantPool::EndSlice() {
+    if (!in_slice) {
+        return;
+    }
+    constant_info = std::move(saved_info);
+    saved_info.clear();
+    insertion_point = saved_point;
+    limit = slice_base;
+    in_slice = false;
+}
+
+void ConstantPool::RestoreSlice(size_t offset_bytes, const u8* data, size_t size_bytes) {
+    ASSERT(offset_bytes / align_size >= slice_base && offset_bytes + size_bytes <= pool.size_bytes());
+    std::memcpy(reinterpret_cast<u8*>(pool.data()) + offset_bytes, data, size_bytes);
 }
 
 Xbyak::Address ConstantPool::GetConstant(const Xbyak::AddressFrame& frame, u64 lower, u64 upper) {
     const auto constant = ConstantT(lower, upper);
     auto iter = constant_info.find(constant);
     if (iter == constant_info.end()) {
-        ASSERT(insertion_point < pool.size());
+        if (in_slice && insertion_point >= limit) {
+            throw std::length_error("dynarmic: constant pool slice full");
+        }
+        ASSERT(insertion_point < limit);
         ConstantT& target_constant = pool[insertion_point];
         target_constant = constant;
         iter = constant_info.insert({constant, &target_constant}).first;
