@@ -42,10 +42,9 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
         .ret_rip = iter->resume_rip,
     };
 
-    if (const auto mit = fastmem_recompile_markers.find(rip_); mit != fastmem_recompile_markers.end()) {
-        const auto marker = mit->second;
-        do_not_fastmem.insert(marker);
-        InvalidateBasicBlocks({std::get<0>(marker)});
+    if (const auto marker = FindRecompileMarker(rip_)) {
+        do_not_fastmem.insert(*marker);
+        InvalidateBasicBlocks({std::get<0>(*marker)});
     }
 
     return result;

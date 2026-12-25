@@ -66,10 +66,36 @@ public:
         }
     }
 
+    // Sites of the blocks loaded from an image cache: sorted by off from loaded_base, cb indexes loaded_callbacks
+    // (kLoadedResume: the callback is the resume address). One array handed over at load, instead of an insert per site.
+    static constexpr u16 kLoadedResume = 0xFFFF;
+    void SetLoaded(u64 lbase, std::vector<StaticEntry> e, std::vector<u64> cbs) {
+        loaded_base = lbase;
+        loaded_entries = std::move(e);
+        loaded_callbacks = std::move(cbs);
+    }
+    template<typename F>
+    void ForEachLoaded(F&& f) const {
+        for (const auto& e : loaded_entries) {
+            const u64 fault = loaded_base + e.off;
+            const u64 resume = fault + e.delta;
+            f(fault, FastmemPatchInfo{resume, e.cb == kLoadedResume ? resume : loaded_callbacks[e.cb]});
+        }
+    }
+
     const FastmemPatchInfo* Lookup(u64 fault) {
         if (const auto it = overflow.find(fault); it != overflow.end()) {
             found = it->second;
             return &found;
+        }
+        if (!loaded_entries.empty() && fault >= loaded_base && fault - loaded_base <= 0xFFFFFFFFu) {
+            const u32 off = static_cast<u32>(fault - loaded_base);
+            const auto it = std::lower_bound(loaded_entries.begin(), loaded_entries.end(), off, [](const StaticEntry& e, u32 o) { return e.off < o; });
+            if (it != loaded_entries.end() && it->off == off) {
+                const u64 resume = fault + it->delta;
+                found = FastmemPatchInfo{resume, it->cb == kLoadedResume ? resume : loaded_callbacks[it->cb]};
+                return &found;
+            }
         }
         if (static_n && fault >= static_base && fault - static_base <= 0xFFFFFFFFu) {
             const u32 off = static_cast<u32>(fault - static_base);
@@ -115,11 +141,15 @@ public:
         sorted = 0;
         static_n = 0;
         static_entries = nullptr;
+        loaded_entries.clear();
+        loaded_entries.shrink_to_fit();
+        loaded_callbacks.clear();
     }
 
     size_t size() const { return entries.size() + overflow.size(); }
     void reserve(size_t n) { entries.reserve(n); }
     size_t static_size() const { return static_n; }
+    size_t loaded_size() const { return loaded_entries.size(); }
     size_t MemoryBytes() const { return entries.capacity() * sizeof(Entry) + overflow.bucket_count() * 32 + callbacks.capacity() * 8; }
 
 private:
@@ -148,6 +178,9 @@ private:
     const StaticEntry* static_entries = nullptr;
     size_t static_n = 0;
     std::vector<u64> static_callbacks;
+    u64 loaded_base = 0;
+    std::vector<StaticEntry> loaded_entries;
+    std::vector<u64> loaded_callbacks;
     size_t sorted = 0;
     std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>> entries;
     tsl::robin_map<u64, FastmemPatchInfo> overflow;

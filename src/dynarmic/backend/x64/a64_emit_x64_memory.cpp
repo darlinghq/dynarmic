@@ -804,15 +804,15 @@ void A64EmitX64::EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vec
 
 // Runs in the fault handler (with the emitter lock held under shared translations).
 std::optional<FakeCall> A64EmitX64::AtomicRestartCallback(u64 rip) {
-    const auto it = atomic_restart_sites.find(rip);
-    if (it == atomic_restart_sites.end()) {
+    const auto site = FindAtomicRestart(rip);
+    if (!site) {
         return std::nullopt;
     }
     const FastmemPatchInfo* info = fastmem_patch_info.Lookup(rip);
     if (!info) {
         return std::nullopt;
     }
-    const auto [block, instruction] = it->second;
+    const auto [block, instruction] = *site;
     do_not_inline_atomic.insert(instruction.Value());
     InvalidateBasicBlocks({block});
     if (shared_invalidate_gen) {

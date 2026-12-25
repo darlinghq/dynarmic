@@ -129,7 +129,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         // A site that is retranslated to use the callbacks unlinks its block. Other threads may still reach the old
         // block through their return stack buffers and lookup caches, faulting at the site every time: a new
         // generation makes them drop those.
-        const bool retranslates = shared_invalidate_gen && fastmem_recompile_markers.count(rip_) != 0;
+        const bool retranslates = shared_invalidate_gen && FindRecompileMarker(rip_).has_value();
         const FakeCall result = FastmemCallback(rip_);
         if (retranslates) {
             ++*shared_invalidate_gen;
@@ -859,6 +859,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     };
     fastmem_patch_info.ForEach(save_fm);
     fastmem_patch_info.ForEachStatic(save_fm);  // Speed 7: sites of the static image (in persisted = registered blocks)
+    fastmem_patch_info.ForEachLoaded(save_fm);  // sites of blocks loaded from an image cache
     // Speed 7: link sites of the static image, with the dynamic ones
     const auto for_each_site = [&](auto&& f) {
         patch_information.ForEach(f);
@@ -2089,7 +2090,39 @@ void A64EmitX64::ClearCache() {
     fastmem_patch_info.clear();
     fastmem_recompile_markers.clear();
     atomic_restart_sites.clear();
+    loaded_markers.clear();
+    loaded_markers.shrink_to_fit();
+    loaded_restarts.clear();
+    loaded_restarts.shrink_to_fit();
     reloc_entries.clear();
+}
+
+std::optional<A64EmitX64::DoNotFastmemMarker> A64EmitX64::FindRecompileMarker(u64 rip) const {
+    if (const auto it = fastmem_recompile_markers.find(rip); it != fastmem_recompile_markers.end()) {
+        return it->second;
+    }
+    if (!loaded_markers.empty() && rip >= loaded_sites_base && rip - loaded_sites_base <= 0xFFFFFFFFu) {
+        const u32 off = static_cast<u32>(rip - loaded_sites_base);
+        const auto it = std::lower_bound(loaded_markers.begin(), loaded_markers.end(), off, [](const LoadedMarker& m, u32 o) { return m.site_off < o; });
+        if (it != loaded_markers.end() && it->site_off == off) {
+            return DoNotFastmemMarker{IR::LocationDescriptor{it->block_desc}, it->inst};
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> A64EmitX64::FindAtomicRestart(u64 rip) const {
+    if (const auto it = atomic_restart_sites.find(rip); it != atomic_restart_sites.end()) {
+        return it->second;
+    }
+    if (!loaded_restarts.empty() && rip >= loaded_sites_base && rip - loaded_sites_base <= 0xFFFFFFFFu) {
+        const u32 off = static_cast<u32>(rip - loaded_sites_base);
+        const auto it = std::lower_bound(loaded_restarts.begin(), loaded_restarts.end(), off, [](const LoadedRestart& r, u32 o) { return r.site_off < o; });
+        if (it != loaded_restarts.end() && it->site_off == off) {
+            return std::make_pair(IR::LocationDescriptor{it->block_desc}, IR::LocationDescriptor{it->instruction_desc});
+        }
+    }
+    return std::nullopt;
 }
 
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {

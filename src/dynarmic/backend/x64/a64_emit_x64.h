@@ -311,6 +311,22 @@ protected:
     // instruction -> (block, guest instruction), and the guest instructions that call the callback from then on.
     tsl::robin_map<u64, std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> atomic_restart_sites;
     std::set<u64> do_not_inline_atomic;
+    // The markers and restart sites of the blocks loaded from an image cache, sorted by host offset from
+    // loaded_sites_base: searched on a fault (FindRecompileMarker, FindAtomicRestart) instead of being inserted into the
+    // maps above one by one when the file is loaded.
+    struct LoadedMarker {
+        u32 site_off, inst;
+        u64 block_desc;
+    };
+    struct LoadedRestart {
+        u32 site_off, pad;
+        u64 block_desc, instruction_desc;
+    };
+    u64 loaded_sites_base = 0;
+    std::vector<LoadedMarker> loaded_markers;
+    std::vector<LoadedRestart> loaded_restarts;
+    std::optional<DoNotFastmemMarker> FindRecompileMarker(u64 rip) const;
+    std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> FindAtomicRestart(u64 rip) const;
     bool AtomicRestart() const;
     bool InlineAtomic(IR::Inst* inst) const;
 
