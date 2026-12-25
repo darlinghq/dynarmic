@@ -1778,6 +1778,54 @@ void EmitX64::EmitFPDoubleToFixedS16(EmitContext& ctx, IR::Inst* inst) {
     EmitFPToFixed<64, false, 16>(code, ctx, inst);
 }
 
+// x86Sim: toward zero, modulo 2^32; NaN and infinity give 0. cvttsd2si raises what Arm does: invalid when the value does not fit
+// an int32, else inexact for a fraction. What does not fit comes out as 0x80000000 and is made from the number's own bits.
+void EmitX64::EmitFPDoubleToInt32Modulo(EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.ScratchGpr(HostLoc::RCX);  // the shifts
+    const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ScratchGpr();
+    SharedLabel big = GenSharedLabel(), end = GenSharedLabel();
+
+    code.cvttsd2si(result.cvt32(), src);
+    code.cmp(result.cvt32(), 1);
+    code.jo(*big, code.T_NEAR);
+    code.L(*end);
+
+    ctx.deferred_emits.emplace_back([=, &code = code] {
+        Xbyak::Label left, shift, sign, positive;
+        code.L(*big);  // at least 2^31 either way (or -2^31 itself), infinity or NaN
+        code.movq(result, src);
+        code.mov(rcx, result);
+        code.shl(result, 12);
+        code.shr(result, 12);
+        code.bts(result, 52);
+        code.shr(rcx, 52);
+        code.and_(ecx, 0x7FF);
+        code.sub(ecx, 1023 + 52);
+        code.jae(left);
+        code.neg(ecx);  // 1 to 21
+        code.shr(result, cl);
+        code.jmp(sign);
+        code.L(left);
+        code.cmp(ecx, 32);
+        code.jb(shift);
+        code.xor_(result.cvt32(), result.cvt32());  // a multiple of 2^32, infinity or NaN
+        code.L(shift);
+        code.shl(result, cl);
+        code.L(sign);
+        code.movmskpd(ecx, src);
+        code.test(cl, 1);
+        code.jz(positive);
+        code.neg(result.cvt32());
+        code.L(positive);
+        code.mov(result.cvt32(), result.cvt32());
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    ctx.reg_alloc.DefineValue(inst, result);
+}
+
 void EmitX64::EmitFPDoubleToFixedS32(EmitContext& ctx, IR::Inst* inst) {
     EmitFPToFixed<64, false, 32>(code, ctx, inst);
 }
@@ -2115,6 +2163,8 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(args[0]);
+        // Before the branch: what the allocator spills for it has to be spilled on both paths.
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.pxor(result, result);
 
         Xbyak::Label negative;
@@ -2127,7 +2177,6 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.jmp(end);
 
         code.L(negative);
-        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.mov(tmp, from);
         code.shr(tmp, 1);
         code.and_(from.cvt32(), 1);

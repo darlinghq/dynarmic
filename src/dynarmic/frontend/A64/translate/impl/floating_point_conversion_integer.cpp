@@ -164,6 +164,23 @@ bool TranslatorVisitor::FCVTNU_float(bool sf, Imm<2> type, Vec Vn, Reg Rd) {
     return FloaingPointConvertUnsignedInteger(*this, sf, type, Vn, Rd, FP::RoundingMode::ToNearest_TieEven);
 }
 
+// x86Sim: JavaScript's ToInt32 of a double. Z: the result is the value itself (not a fraction, not too large, no NaN, not -0).
+bool TranslatorVisitor::FJCVTZS(Vec Vn, Reg Rd) {
+    const IR::U64 operand = V_scalar(64, Vn);
+    const IR::U32 result = ir.FPDoubleToInt32Modulo(operand);
+
+    // None of the values without Z has the bits of its result as a double, so the bits are all there is to compare. A subnormal
+    // number counts as the zero it is flushed to.
+    constexpr u64 one = 0x3FF0000000000000;
+    const IR::U64 value = ir.current_location->FPCR().FZ() ? IR::U64{ir.FPMul(operand, ir.Imm64(one))} : operand;
+    const IR::U64 back = ir.FPSignedFixedToDouble(result, 0, FP::RoundingMode::TowardsZero);
+    const IR::U32 zeros = ir.LeastSignificantWord(ir.CountLeadingZeros(ir.Eor(value, back)));  // 64: equal
+
+    X(32, Rd, result);
+    ir.SetNZCVRaw(ir.LogicalShiftLeft(ir.LogicalShiftRight(zeros, ir.Imm8(6)), ir.Imm8(30)));
+    return true;
+}
+
 bool TranslatorVisitor::FCVTZS_float_int(bool sf, Imm<2> type, Vec Vn, Reg Rd) {
     return FloaingPointConvertSignedInteger(*this, sf, type, Vn, Rd, FP::RoundingMode::TowardsZero);
 }
