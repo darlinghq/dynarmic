@@ -42,6 +42,10 @@ public:
         std::uint64_t fastmem_faults = 0, checked_retranslations = 0;
         /// x86Sim: interpreted (UserConfig::interpret_threshold): blocks run, guest instructions run, PCs sent to translation
         std::uint64_t interp_blocks = 0, interp_insns = 0, interp_unsupported = 0;
+        /// x86Sim (X86SIM_A64_PROFILE only): of translate_ns, the translating threads' CPU time, and the time spent
+        /// waiting for the shared lock before emitting (translate_ns is wall time: a thread preempted while
+        /// translating counts too)
+        std::uint64_t translate_cpu_ns = 0, translate_lock_ns = 0;
     };
     static SharedStats GetSharedStats(const SharedCode& shared);
     /// x86Sim (X86SIM_A64_BLOCKCOUNT=1): how often the translated blocks ran, as a histogram line (empty when off)
@@ -65,6 +69,14 @@ public:
     /// is otherwise never freed (see UserConfig::code_cache_low_water). The caller guarantees that no Jit on the
     /// shared cache runs, or is inside a callback, until this returns.
     static void ResetCode(SharedCode& shared);
+    /// x86sim-retail: in a child forked with the translation lock held (LockShared in a pthread_atfork prepare
+    /// handler): the lock as new. Unlocking it there fails (a recursive mutex checks its owner, whose thread id the
+    /// child does not have), and the child would wait for it at its first translation.
+    static void ResetSharedLockInChild(SharedCode& shared);
+    /// x86sim-retail: drops every block this process translated itself (not the AOT image's) and gives their memory back
+    /// (code pages, records, the fast dispatch table). No thread may be running translated code: the caller holds them
+    /// out of Run. Returns the code bytes released.
+    static std::size_t DropLiveTranslations(SharedCode& shared);
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
     /// with a guest PC in [lo, hi) (training feedback from processes that run on the AOT image).
     static std::vector<std::uint64_t> GetDynamicDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
