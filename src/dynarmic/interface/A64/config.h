@@ -383,6 +383,12 @@ struct UserConfig {
     /// Stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions,
     /// the interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
     std::array<std::int8_t, 4> pinned_regs{-1, -1, -1, -1};
+    /// When false, the memory callbacks (MemoryRead*, MemoryWrite*, MemoryWriteExclusive*) promise not to read or
+    /// write guest registers (GetRegister/SetRegister and the like), so the fastmem fallbacks do not store the
+    /// pinned registers to the JitState before them and load them after: fewer instructions on every fallback and a
+    /// smaller prelude (a store and a load per pinned register in each of several thousand fallback thunks). A
+    /// callback that stops execution (HaltExecution) still sees the right state once Run() returns.
+    bool memory_callbacks_access_registers = true;
 
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).

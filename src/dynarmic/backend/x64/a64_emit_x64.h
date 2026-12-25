@@ -220,6 +220,17 @@ protected:
     }
     void EmitPinnedStore();
     void EmitPinnedLoad();
+    // around a memory callback in a fastmem fallback (UserConfig::memory_callbacks_access_registers)
+    void EmitFallbackPinnedStore() {
+        if (conf.memory_callbacks_access_registers) {
+            EmitPinnedStore();
+        }
+    }
+    void EmitFallbackPinnedLoad() {
+        if (conf.memory_callbacks_access_registers) {
+            EmitPinnedLoad();
+        }
+    }
     void LoadGuestX(const Xbyak::Reg64& dst, int guest);
     void StoreGuestX(int guest, const Xbyak::Reg64& src);
     FastDispatchEntry* FastDispatchSlot(u64 location_descriptor) const;
