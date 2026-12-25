@@ -187,6 +187,7 @@ void A64EmitX64::ClearImageCache() {
     cached_max_guest_bytes = 0;
     cached_armed = 0;
     image_cache_growth = 0;
+    image_cache_end = 0;
 }
 
 // What a thread needs to find out without the lock whether a loaded block is there for some code
@@ -286,14 +287,27 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
     }
 }
 
+static bool InRanges(const std::vector<std::pair<u64, u64>>& ranges, u64 pc) {
+    const auto it = std::upper_bound(ranges.begin(), ranges.end(), pc, [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
+    return it != ranges.begin() && pc < std::prev(it)->second;
+}
+
+u64 A64EmitX64::ImageCacheGrowth(const std::vector<std::pair<u64, u64>>& ranges) const {
+    const u64 begin = std::max(image_cache_end, reinterpret_cast<u64>(code.GetCodeBegin()));
+    const u64 end = reinterpret_cast<u64>(code.MainCodeEnd());
+    u64 n = 0;
+    for (const auto& [loc, bd] : block_descriptors) {
+        const u64 ep = reinterpret_cast<u64>(bd.entrypoint);
+        n += bd.persistable && ep >= begin && ep + bd.size <= end && InRanges(ranges, A64::LocationDescriptor{loc}.PC());
+    }
+    return n;
+}
+
 size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, const std::vector<std::pair<u64, u64>>& ranges) {
     if (!code.HostCallStack()) {
         return 0;  // links can only be written out unlinked when they are the shared kind
     }
-    const auto in_ranges = [&ranges](u64 pc) {
-        const auto it = std::upper_bound(ranges.begin(), ranges.end(), pc, [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
-        return it != ranges.begin() && pc < std::prev(it)->second;
-    };
+    const auto in_ranges = [&ranges](u64 pc) { return InRanges(ranges, pc); };
 
     struct Candidate {
         u64 desc;
@@ -569,6 +583,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         put(slab.data(), slab.size());
         put(pool.data(), pool.size());
         slab = std::move(payload);
+        image_cache_end = begin_u + code_size;
     }
 
     hdr.payload_hash = Hash(slab.data(), slab.size());
@@ -772,6 +787,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     }
     cached_max_guest_bytes = max_guest;
     image_cache_growth = 0;
+    image_cache_end = begin_u + hdr.code_size;
     PublishCachedIndex();
     return cached_blocks.size();
 }

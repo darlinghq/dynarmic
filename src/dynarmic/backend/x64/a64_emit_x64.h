@@ -146,6 +146,8 @@ public:
     };
     /// Persistable blocks translated since the cache was created or last emptied.
     u64 ImageCacheGrowth() const { return image_cache_growth; }
+    /// Those of blocks with code in ranges, since the last load or save.
+    u64 ImageCacheGrowth(const std::vector<std::pair<u64, u64>>& ranges) const;
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
@@ -475,6 +477,7 @@ protected:
     u32 cached_max_guest_bytes = 0;
     size_t cached_armed = 0;
     u64 image_cache_growth = 0;
+    u64 image_cache_end = 0;  // where the code of the last load or save ends
     void ClearImageCache();
     void DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered);
     // The tables of the loaded blocks, for CachedBlockWaiting
