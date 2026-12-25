@@ -6,12 +6,15 @@
 #pragma once
 
 #include <atomic>
+#include <cstdio>
 
 #include <array>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include <boost/container/flat_map.hpp>
 
@@ -102,6 +105,17 @@ public:
     void SetConstantPoolRegion(const std::vector<u8>& pool, size_t region_off);
 
     void ClearCache() override;
+
+    /// Image cache (Jit::SaveImageCache and friends): translations of guest code from files, saved by one process
+    /// and loaded by later ones. Loaded blocks stay unreachable until their guest range is activated.
+    size_t SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, const std::vector<std::pair<u64, u64>>& ranges);
+    size_t LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id);
+    size_t ActivateCachedRange(u64 lo, u64 hi);
+    /// The armed loaded block for location, registered now; nullptr when there is none. Not while emitting.
+    CodePtr ActivateCachedBlock(IR::LocationDescriptor location);
+    void DiscardCachedRange(u64 lo, u64 hi);
+    /// Persistable blocks translated since the cache was created or last emptied.
+    u64 ImageCacheGrowth() const { return image_cache_growth; }
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
@@ -299,6 +313,35 @@ protected:
     std::set<u64> do_not_inline_atomic;
     bool AtomicRestart() const;
     bool InlineAtomic(IR::Inst* inst) const;
+
+    // Image cache: the blocks of a loaded file, sorted by guest PC, and their link sites, sorted by site offset.
+    struct CachedBlock {
+        enum State : u32 {
+            Dropped,  // invalidated or replaced: never used nor saved
+            Pending,  // loaded; its code is not mapped in this process (yet)
+            Armed,    // its code is mapped: registered on first lookup
+            Active,   // registered (block_descriptors has it)
+        };
+        u64 desc;
+        u32 off;
+        u32 size;
+        u32 guest_bytes;
+        State state;
+    };
+    static u64 CachedPC(const CachedBlock& b) { return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC(); }
+    struct CachedLink {
+        u64 target;
+        u32 site_off;
+        u8 kind;
+    };
+    std::vector<CachedBlock> cached_blocks;
+    std::vector<CachedLink> cached_links;
+    u32 cached_max_guest_bytes = 0;
+    size_t cached_armed = 0;
+    u64 image_cache_growth = 0;
+    void ClearImageCache();
+    void DropCachedBlocks(u64 lo, u64 hi, bool armed_only);
+    u64 PreludeLayoutHash() const;
     void EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vector<const void*> sites);
     std::optional<FakeCall> AtomicRestartCallback(u64 rip);
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;

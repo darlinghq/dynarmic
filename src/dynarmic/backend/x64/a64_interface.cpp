@@ -253,6 +253,32 @@ std::size_t Jit::SavePersistentCache(SharedCode& shared, const std::string& path
     return shared.emitter.SavePersistentCache(path, cache_uuid, build_id, cache_lo, cache_hi);  // locks itself
 }
 
+std::size_t Jit::SaveImageCache(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id,
+                                const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    return shared.emitter.SaveImageCache(f, key, build_id, ranges);  // locks itself
+}
+
+std::size_t Jit::LoadImageCache(SharedCode& shared, const std::uint8_t* data, std::size_t size,
+                                const std::uint8_t key[16], std::uint64_t build_id) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.LoadImageCache(data, size, key, build_id);
+}
+
+std::size_t Jit::ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ActivateCachedRange(lo, hi);
+}
+
+void Jit::DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
+    std::unique_lock lock{shared.mutex()};
+    shared.emitter.DiscardCachedRange(lo, hi);
+}
+
+std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    return shared.emitter.ImageCacheGrowth();
+}
+
 std::uint64_t Jit::HostFeatures() {
     return static_cast<std::uint64_t>(GetHostFeatures());
 }
@@ -796,6 +822,13 @@ private:
                     *l0e = L0Entry{current_location.Value(), block->entrypoint};
                 }
                 return block->entrypoint;
+            }
+            // A block loaded from an image cache file, for code that is mapped: no translation needed.
+            if (conf.shared_translations) {
+                if (const CodePtr ep = emitter.ActivateCachedBlock(current_location)) {
+                    shared->stats.blocks++;
+                    return ep;
+                }
             }
             const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
             if (conf.shared_translations) {

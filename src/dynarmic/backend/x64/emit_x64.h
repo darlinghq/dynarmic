@@ -94,6 +94,7 @@ public:
         CodePtr entrypoint;  // Entrypoint of emitted code
         u32 size;            // Length in bytes of emitted code
         u32 persistable = 0; // x86Sim: no host calls, may go to the persistent cache (was a separate vector)
+        u32 guest_bytes = 0; // bytes of guest code the block translates (persistable blocks)
     };
 
     explicit EmitX64(BlockOfCode& code);

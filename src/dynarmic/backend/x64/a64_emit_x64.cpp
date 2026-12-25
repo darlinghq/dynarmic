@@ -432,8 +432,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     auto bd = RegisterBlock(descriptor, entrypoint, size);
     // Track persistable blocks (no host calls; PC filter applied at save time).
     if (!ctx.has_host_call && !ctx.IsSingleStep()) {
-        block_descriptors.find(descriptor).value().persistable = 1;
+        const u32 guest_bytes = static_cast<u32>(std::max<u64>(end_location.PC() - descriptor.PC(), 4));
+        auto& stored = block_descriptors.find(descriptor).value();
+        stored.persistable = 1;
+        stored.guest_bytes = guest_bytes;
         bd.persistable = 1;
+        bd.guest_bytes = guest_bytes;
+        image_cache_growth++;
     }
     return bd;
 }
@@ -2049,6 +2054,7 @@ std::string A64EmitX64::MemoryReport() const {
 
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
+    ClearImageCache();
     fault_sites.clear();  // keyed by host address: new code may reuse the addresses
     block_ranges.ClearCache();
     ClearFastDispatchTable();
@@ -2059,6 +2065,13 @@ void A64EmitX64::ClearCache() {
 }
 
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
+    // Loaded blocks armed for this memory are not registered on lookup any more: it may hold other code now.
+    for (const auto& r : ranges) {
+        const u64 first = boost::icl::first(r), last = boost::icl::last(r);
+        if (first <= last) {
+            DropCachedBlocks(first, last == ~u64{0} ? last : last + 1, true);
+        }
+    }
     auto locations = block_ranges.InvalidateRanges(ranges);
     if (static_image.active) {
         // static blocks cover one guest insn [pc, pc+3], as block_ranges did for loaded blocks
