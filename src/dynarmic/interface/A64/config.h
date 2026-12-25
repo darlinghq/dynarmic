@@ -401,6 +401,11 @@ struct UserConfig {
     /// standard), so a compare before one need not store it. With shared_translations.
     bool flags_undefined_across_calls = true;
 
+    /// Whether a compare may leave the guest's NZCV as it was when the guest code after the block (as far as it is looked at)
+    /// does not read it. Off: NZCV is right at the end of every block, and nothing is assumed about how code uses it: a block
+    /// only leaves out what it overwrites itself. With shared_translations.
+    bool flags_look_ahead = true;
+
     /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
     /// caller that reads them: it has none. There a compare before such a ret need not store NZCV either. Other code may have
     /// them (Dart's identity stub).

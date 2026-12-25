@@ -3698,6 +3698,9 @@ static bool WorksForCaller(u32 i) {
 // block that ends in the branch can't see that: it stored NZCV (cmc, lahf, seto, mov) for its successors. This looks ahead in
 // the guest code: where no path reads NZCV before it writes it, the compare leaves the host flags only.
 bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
+    if (!conf.flags_look_ahead) {
+        return false;
+    }
     const u64 start = pc;
     bool frame_restored = false;
     const auto done = [&](bool unread) {
@@ -3814,6 +3817,9 @@ bool A64EmitX64::FlagsReadAt(u64 pc) {
 
 // return_pc: of the call the block ends in, if it does
 bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched) {
+    if (!conf.flags_look_ahead) {
+        return false;
+    }
     const auto at = [&](const IR::LocationDescriptor& l) {
         const u64 pc = A64::LocationDescriptor{l}.PC();
         if (!return_pc) {
