@@ -135,7 +135,16 @@ bool TranslatorVisitor::DSB(Imm<4> /*CRm*/) {
 }
 
 bool TranslatorVisitor::DMB(Imm<4> CRm) {
-    ir.DataMemoryBarrier(CRm.ZeroExtend<u8>());
+    // x86Sim: x86-64 is TSO (no load-load, load-store or store-store reordering; the backend emits no non-temporal
+    // stores), so the inner/non-shareable load (DMB ISHLD/NSHLD) and store (DMB ISHST/NSHST) barriers need no host
+    // fence and only keep their place in the IR as an ordering point for nothing: they are dropped. Full and
+    // outer/system ones still go to the backend, which picks the fence (A64EmitX64::EmitA64DataMemoryBarrier).
+    const u8 crm = CRm.ZeroExtend<u8>();
+    const u8 types = crm & 3, domain = crm >> 2;
+    if ((types == 1 || types == 2) && (domain == 1 || domain == 2)) {
+        return true;
+    }
+    ir.DataMemoryBarrier(crm);
     return true;
 }
 
@@ -158,7 +167,7 @@ bool TranslatorVisitor::MSR_reg(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, I
         ir.SetFPSR(X(32, Rt));
         return true;
     case SystemRegisterEncoding::NZCV:
-        ir.SetNZCVRaw(X(32, Rt));
+        ir.SetNZCVRaw(ir.And(X(32, Rt), ir.Imm32(0xF0000000)));  // an mrs in the same block takes this value
         return true;
     case SystemRegisterEncoding::TPIDR_EL0:
         ir.SetTPIDR(X(64, Rt));

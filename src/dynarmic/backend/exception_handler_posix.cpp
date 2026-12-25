@@ -87,18 +87,22 @@ void RegisterHandler() {
 }
 
 SigHandler::SigHandler() {
-    const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
+    // x86Sim: a signal stack the thread already has stays. Darling keeps its state for signals right below its own
+    // (darling-xnu sigexc.c), and took ours for that one: raise() and abort() on the main thread died with SIGSEGV.
+    stack_t signal_stack{};
+    if (sigaltstack(nullptr, &signal_stack) != 0 || (signal_stack.ss_flags & SS_DISABLE)) {
+        const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
 
-    signal_stack_memory = std::malloc(signal_stack_size);
+        signal_stack_memory = std::malloc(signal_stack_size);
 
-    stack_t signal_stack;
-    signal_stack.ss_sp = signal_stack_memory;
-    signal_stack.ss_size = signal_stack_size;
-    signal_stack.ss_flags = 0;
-    if (sigaltstack(&signal_stack, nullptr) != 0) {
-        fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
-        supports_fast_mem = false;
-        return;
+        signal_stack.ss_sp = signal_stack_memory;
+        signal_stack.ss_size = signal_stack_size;
+        signal_stack.ss_flags = 0;
+        if (sigaltstack(&signal_stack, nullptr) != 0) {
+            fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
+            supports_fast_mem = false;
+            return;
+        }
     }
 
     struct sigaction sa;
@@ -195,6 +199,22 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         const auto iter = sig_handler->FindCodeBlockInfo(CTX_RIP);
         if (iter != sig_handler->code_block_infos.end()) {
             FakeCall fc = iter->cb(CTX_RIP);
+
+#    if defined(__linux__)
+            if (fc.address_reg >= 0) {
+                // Xbyak / x86 register numbers -> ucontext gregs
+                static constexpr int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+                auto& address = mctx.gregs[kGreg[fc.address_reg]];
+                CTX_RSP -= sizeof(u64);
+                *mcl::bit_cast<s64*>(CTX_RSP) = address;
+                const u64 index = fc.index_reg >= 0 ? static_cast<u64>(mctx.gregs[kGreg[fc.index_reg]]) * static_cast<u64>(fc.scale) : 0;
+                address = static_cast<s64>(static_cast<u64>(mctx.gregs[kGreg[fc.base_reg]]) + index + static_cast<u64>(fc.disp));
+                CTX_RSP -= sizeof(u64);
+                *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
+                fc.ret_rip = fc.fixup_rip;
+            }
+#    endif
 
             CTX_RSP -= sizeof(u64);
             *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;

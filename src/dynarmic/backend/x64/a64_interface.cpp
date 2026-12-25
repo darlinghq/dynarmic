@@ -78,6 +78,7 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
                 }
             }
         },
+        conf.shared_translations,
     };
 }
 
@@ -159,12 +160,31 @@ struct Jit::SharedCode final {
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
     u64 invalidate_gen = 0;
+<<<<<<< HEAD
     // Bumped under mutex() on every InvalidateRange, whether or not it unlinked a block (invalidate_gen is bumped only
     // when one was: it makes every thread drop its RSB and lookup caches).
     u64 invalidate_requests = 0;
     // Under mutex(): changes whenever either does (both only grow). A translation made without the lock is used only
     // if this did not change meanwhile.
     u64 TranslateGen() const { return invalidate_gen + invalidate_requests; }
+=======
+    // The last invalidated ranges (under the mutex): code translated while it was rewritten is not registered. invalidate_gen
+    // can't tell, it only counts invalidations that found a block.
+    u64 invalidations = 0;
+    std::array<std::pair<u64, u64>, 64> invalidated{};  // first and last byte
+    bool InvalidatedSince(u64 since, u64 first, u64 last) const {
+        if (invalidations - since > invalidated.size()) {
+            return true;
+        }
+        for (u64 i = since; i < invalidations; i++) {
+            const auto& [lo, hi] = invalidated[i % invalidated.size()];
+            if (lo <= last && first <= hi) {
+                return true;
+            }
+        }
+        return false;
+    }
+>>>>>>> x86sim/x86sim
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
 };
@@ -234,6 +254,7 @@ void Jit::UnlockShared(SharedCode& shared) {
     shared.mutex().unlock();
 }
 
+<<<<<<< HEAD
 void Jit::InvalidateCacheRange(SharedCode& shared, std::uint64_t start_address, std::size_t length) {
     shared.InvalidateRange(start_address, length);
 }
@@ -245,11 +266,26 @@ std::size_t Jit::SpaceRemaining(SharedCode& shared) {
 
 void Jit::ResetCode(SharedCode& shared) {
     shared.Reset();
+=======
+void Jit::ResetSharedLockInChild(SharedCode& shared) {
+    new (&shared.mutex()) std::recursive_mutex();
+>>>>>>> x86sim/x86sim
 }
 
 std::string Jit::GetMemoryReport(SharedCode& shared) {
     std::unique_lock lock{shared.mutex()};
     return shared.emitter.MemoryReport();
+}
+
+std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    std::vector<CodePtr> pinned;
+    if (CodePtr s = shared.interp_stub.load(std::memory_order_acquire)) {
+        pinned.push_back(s);
+    }
+    const std::size_t bytes = shared.emitter.DropLiveTranslations(pinned);
+    ++shared.invalidate_gen;  // every thread's return predictions go (they may point into the dropped code)
+    return bytes;
 }
 
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
@@ -387,18 +423,6 @@ public:
         if (!nested) {
             PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
         }
-        // Shared IC invalidate unlinks blocks but does not touch per-thread RSB. Drop stale return
-        // predictions whenever we observe a newer invalidate_gen (monotonic, lock-free read).
-        if (conf.shared_translations && shared) {
-            const u64 gen = shared->invalidate_gen;
-            if (gen != rsb_invalidate_gen) {
-                rsb_invalidate_gen = gen;
-                jit_state.ResetRSB();
-            }
-            jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
-            jit_state.rsb_gen = rsb_invalidate_gen;
-        }
-        jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
         is_executing = true;
         ++run_depth;
@@ -418,16 +442,27 @@ public:
 
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
-                jit_state.rsb_ptr = new_rsb_ptr;
-                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+            if (!conf.shared_translations) {
+                const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
+                if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+                    jit_state.rsb_ptr = new_rsb_ptr;
+                    return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                }
             }
 
             return GetCurrentBlock();
         }();
 
+        // x86Sim shared translations: a nested run (a guest signal handler) may start in the middle of a block of the outer one
+        A64JitState::Spill outer_spill;
+        const bool keep_spill = nested && conf.shared_translations;
+        if (keep_spill) {
+            outer_spill = jit_state.spill;
+        }
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+        if (keep_spill) {
+            jit_state.spill = outer_spill;
+        }
 
         if (!nested) {
             PerformRequestedCacheInvalidation(hr);
@@ -465,6 +500,7 @@ public:
             // every thread for seconds and surfaces as BKS/XPC assert failures.
             std::unique_lock lock{shared->mutex()};
             ++shared->invalidate_gen;
+            emitter.UnlinkAll();
             emitter.ClearCache();
             return;
         }
@@ -475,7 +511,19 @@ public:
 
     void InvalidateCacheRange(u64 start_address, size_t length) {
         if (conf.shared_translations) {
+<<<<<<< HEAD
             shared->InvalidateRange(start_address, length);
+=======
+            std::unique_lock lock{shared->mutex()};
+            // x86sim: bump the generation (every thread drops its whole RSB on its next return) only when a block was
+            // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
+            // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
+            // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
+            shared->invalidated[shared->invalidations++ % shared->invalidated.size()] = {start_address, end_address};
+            if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
+                ++shared->invalidate_gen;
+            }
+>>>>>>> x86sim/x86sim
             return;
         }
         const auto end_address = static_cast<u64>(start_address + length - 1);
@@ -499,6 +547,9 @@ public:
 
     void HaltExecution(HaltReason hr) {
         Atomic::Or(&jit_state.halt_reason, static_cast<u32>(hr));
+        // x86Sim shared translations: calls check only their room on the stack; without any they look at halt_reason
+        // (terminal_handler_call_check). After it: whoever sets the limit reads halt_reason next.
+        __atomic_store_n(&jit_state.call_stack_limit, ~u64(0), __ATOMIC_SEQ_CST);
     }
 
     void ClearHalt(HaltReason hr) {
@@ -869,6 +920,7 @@ private:
                 }
                 return block->entrypoint;
             }
+<<<<<<< HEAD
             // A block loaded from an image cache file, for code that is mapped: no translation needed.
             if (conf.shared_translations) {
                 if (const CodePtr ep = emitter.ActivateCachedBlock(current_location)) {
@@ -885,12 +937,19 @@ private:
                 }
             }
             const u64 gen_at_miss = conf.shared_translations ? shared->TranslateGen() : 0;
+=======
+            const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+            const u64 invalidations_at_miss = shared->invalidations;
+>>>>>>> x86sim/x86sim
             if (conf.shared_translations) {
                 lock.unlock();
             }
 
-            timespec t0;
+            timespec t0, c0{};
             clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (count) {
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+            }
 
             // JIT Compile (unlocked when shared): MemoryReadCode must not need the shared mutex.
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -955,9 +1014,24 @@ private:
 #endif
             const size_t guest_instructions = ir_block.CycleCount();
 
+            u64 lock_ns = 0;
             if (conf.shared_translations) {
+<<<<<<< HEAD
                 lock.lock();
                 if (shared->TranslateGen() != gen_at_miss) {
+=======
+                if (count) {
+                    timespec l0, l1;
+                    clock_gettime(CLOCK_MONOTONIC, &l0);
+                    lock.lock();
+                    clock_gettime(CLOCK_MONOTONIC, &l1);
+                    lock_ns = Ns(l1) - Ns(l0);
+                } else {
+                    lock.lock();
+                }
+                if (shared->invalidate_gen != gen_at_miss ||
+                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
+>>>>>>> x86sim/x86sim
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
@@ -998,7 +1072,14 @@ private:
             shared->stats.blocks++;
             shared->stats.guest_instructions += guest_instructions;
             shared->stats.code_bytes += block_of_code.getCurr<const u8*>() - start_code;
-            shared->stats.translate_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + t1.tv_nsec - t0.tv_nsec;
+            shared->stats.translate_ns += Ns(t1) - Ns(t0);
+            if (count) {
+                timespec c1;
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                shared->stats.translate_cpu_ns += Ns(c1) - Ns(c0);
+                // A retry or a block another thread emitted contributes neither wall nor CPU time.
+                shared->stats.translate_lock_ns += lock_ns;
+            }
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
             if (conf.shared_translations && conf.code_cache_low_water && block_of_code.SpaceRemaining() < conf.code_cache_low_water) {
                 // The embedder resets the cache once every Jit on it has stopped (Jit::ResetCode).
@@ -1032,7 +1113,6 @@ private:
 
     bool is_executing = false;
     size_t run_depth = 0;
-    u64 rsb_invalidate_gen = 0;  // last shared->invalidate_gen we ResetRSB'd for
 
     // x86Sim Perf 1: a small direct-mapped cache in front of FastDispatchProbe, one per Jit (= per guest thread, so
     // no locking). GetBlock runs on every re-entry from the run loop (each native call returns through it) and on the
@@ -1058,6 +1138,7 @@ public:
         return on;
     }
     static void Count(u64& c) { __atomic_fetch_add(&c, 1, __ATOMIC_RELAXED); }
+    static u64 Ns(const timespec& t) { return static_cast<u64>(t.tv_sec) * 1000000000ull + static_cast<u64>(t.tv_nsec); }
     u64 CurrentPC() const { return jit_state.pc; }
     Jit::SharedStats& SharedStatsRef() {
         static Jit::SharedStats unshared;

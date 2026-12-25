@@ -4,15 +4,23 @@
  */
 
 #include <array>
+#include <cstring>
 #include <initializer_list>
+#include <map>
+#include <optional>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <mcl/scope_exit.hpp>
 #include <mcl/type_traits/integer_of_size.hpp>
 #include <xbyak/xbyak.h>
+#include <Zydis/Zydis.h>
+
+#include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/basic_block.h"
 
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/abi.h"
@@ -111,6 +119,132 @@ void A64EmitX64::GenMemory128Accessors() {
     PerfMapRegister(memory_exclusive_write_128, code.getCurr(), "a64_memory_exclusive_write_128");
 }
 
+static bool OnlyAdds(const IR::Inst& add) {
+    return !add.GetArg(0).IsImmediate() && add.GetArg(2).IsImmediate() && !add.GetArg(2).GetU1() && !add.HasAssociatedPseudoOperation();
+}
+
+void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
+    for (const auto& inst : ctx.block) {
+        const auto computes = [&](size_t arg, IR::Opcode op) {
+            if (inst.GetArg(arg).IsImmediate()) {
+                return false;
+            }
+            const IR::Inst* const value = inst.GetArg(arg).GetInst();
+            return value->GetOpcode() == op && value->UseCount() == 1 && !value->GetArg(0).IsImmediate();
+        };
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::Add32:
+        case IR::Opcode::Add64:
+            if (OnlyAdds(inst) && computes(1, inst.GetOpcode() == IR::Opcode::Add64 ? IR::Opcode::LogicalShiftLeft64 : IR::Opcode::LogicalShiftLeft32)) {
+                const IR::Inst* const shift = inst.GetArg(1).GetInst();
+                if (shift->GetArg(1).IsImmediate() && shift->GetArg(1).GetU8() >= 1 && shift->GetArg(1).GetU8() <= 3) {
+                    ctx.computed_at_use.push_back(shift);
+                }
+            }
+            break;
+        case IR::Opcode::CountLeadingZeros32:
+        case IR::Opcode::CountLeadingZeros64:
+            if (code.HasHostFeature(HostFeature::BMI1) && computes(0, inst.GetOpcode() == IR::Opcode::CountLeadingZeros64 ? IR::Opcode::ReverseBits64 : IR::Opcode::ReverseBits32)) {
+                ctx.computed_at_use.push_back(inst.GetArg(0).GetInst());
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+// x86Sim: address folding. An Add64(base, imm) whose every use is the address of a plain (not ordered, not exclusive)
+// fastmem load or store becomes [base + imm] in each access: LDR/STR/LDUR/LDP/STP with an offset were an lea (or a
+// mov + add) into another register before the access. Only with unchecked fastmem (no inline range check on the
+// address) outside checked blocks. A fault of such an access is fixed up by FoldedFaultAdjust / GenFoldedFixups.
+// An Add64(base, index) with one use, as such an address, is computed by the access: [base + index], or [base + index * 8] for a
+// shifted index.
+// X86SIM_A64_FOLD=0: off.
+void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
+    ctx.folded_adds.clear();
+    static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_FOLD"); return !e || std::atoi(e) != 0; }();
+    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access || conf.page_table) {
+        return;
+    }
+    ctx.folds_addresses = do_not_fastmem.empty();
+    // Counts, per eligible Add64, its uses as such an address; it folds when that is all its uses
+    std::vector<std::pair<const IR::Inst*, size_t>>& uses = fold_scratch;
+    uses.clear();
+    for (auto& inst : ctx.block) {
+        size_t acc;
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::A64ReadMemory8:
+        case IR::Opcode::A64ReadMemory16:
+        case IR::Opcode::A64ReadMemory32:
+        case IR::Opcode::A64ReadMemory64:
+        case IR::Opcode::A64ReadMemory128:
+            acc = 2;
+            break;
+        case IR::Opcode::A64WriteMemory8:
+        case IR::Opcode::A64WriteMemory16:
+        case IR::Opcode::A64WriteMemory32:
+        case IR::Opcode::A64WriteMemory64:
+        case IR::Opcode::A64WriteMemory128:
+            acc = 3;
+            break;
+        default:
+            continue;
+        }
+        const IR::Value addr = inst.GetArg(1);
+        if (addr.IsImmediate() || IsOrdered(inst.GetArg(acc).GetAccType()) || (!do_not_fastmem.empty() && !ShouldFastmem(ctx, &inst))) {
+            continue;
+        }
+        const IR::Inst* add = addr.GetInst();
+        if (add->GetOpcode() != IR::Opcode::Add64 || !OnlyAdds(*add)) {
+            continue;
+        }
+        if (!add->GetArg(1).IsImmediate()) {
+            if (add->UseCount() == 1) {
+                ctx.computed_at_use.push_back(add);
+            }
+            continue;
+        }
+        const s64 d = static_cast<s64>(add->GetArg(1).GetImmediateAsU64());
+        if (d == 0 || d <= -s64(0x7FFF'FFFF) || d > s64(0x7FFF'FFFF)) {
+            continue;
+        }
+        bool found = false;
+        for (auto& [a, n] : uses) {
+            if (a == add) {
+                n++;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            uses.emplace_back(add, 1);
+        }
+    }
+    for (const auto& [a, n] : uses) {
+        if (n == a->UseCount()) {
+            ctx.folded_adds.emplace_back(a, static_cast<s32>(a->GetArg(1).GetImmediateAsU64()));
+        }
+    }
+}
+
+// x86Sim: see FoldedFaultAdjust. Entered by the fallback's ret with [rsp] = the access's resume rip and
+// [rsp + 8] = what the register held that the fault handler put the address in.
+void A64EmitX64::GenFoldedFixups() {
+    if (!FastmemUnchecked(conf)) {
+        return;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 15) {  // rsp, r15 (the JitState) never hold an address
+            continue;
+        }
+        code.align();
+        folded_fixups[i] = code.getCurr<u64>();
+        code.mov(Xbyak::Reg64{i}, code.qword[rsp + 8]);
+        code.ret(8);
+    }
+}
+
 void A64EmitX64::GenFastmemFallbacks() {
     for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
         m->reserve(2048);
@@ -120,6 +254,29 @@ void A64EmitX64::GenFastmemFallbacks() {
             m->shrink_to_fit();
         }
     };
+    // A thunk is mostly the save and restore of the caller-saved registers: ~50 of its ~60 instructions, position
+    // independent, a few variants for ~6,000 thunks in every process. Each is encoded once and copied after that.
+    std::map<std::pair<bool, std::optional<HostLoc>>, std::vector<u8>> sequences;
+    const auto emit_sequence = [&](bool save, std::optional<HostLoc> except) {
+        auto& bytes = sequences[{save, except}];
+        if (!bytes.empty()) {
+            std::memcpy(code.getCurr<u8*>(), bytes.data(), bytes.size());
+            code.setSize(code.getSize() + bytes.size());
+            return;
+        }
+        const u8* const start = code.getCurr();
+        if (save) {
+            except ? ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        } else {
+            except ? ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PopCallerSaveRegistersAndAdjustStack(code);
+        }
+        bytes.assign(start, code.getCurr());
+    };
+    const auto save_all = [&] { emit_sequence(true, std::nullopt); };
+    const auto restore_all = [&] { emit_sequence(false, std::nullopt); };
+    const auto save_except = [&](HostLoc loc) { emit_sequence(true, loc); };
+    const auto restore_except = [&](HostLoc loc) { emit_sequence(false, loc); };
+
     const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
         {8, Devirtualize<&A64::UserCallbacks::MemoryRead8>(conf.callbacks)},
@@ -149,7 +306,7 @@ void A64EmitX64::GenFastmemFallbacks() {
             for (int value_idx : idxes) {
                 code.align();
                 read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+                save_except(HostLocXmmIdx(value_idx));
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
@@ -162,13 +319,13 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (value_idx != 1) {
                     code.movaps(Xbyak::Xmm{value_idx}, xmm1);
                 }
-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+                restore_except(HostLocXmmIdx(value_idx));
                 code.ret();
                 PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
 
                 code.align();
                 write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStack(code);
+                save_all();
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
@@ -181,13 +338,13 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (ordered) {
                     code.mfence();
                 }
-                ABI_PopCallerSaveRegistersAndAdjustStack(code);
+                restore_all();
                 code.ret();
                 PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
 
                 code.align();
                 exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+                save_except(HostLoc::RAX);
                 if (value_idx != 1) {
                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
                 }
@@ -205,7 +362,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 EmitFallbackPinnedStore();
                 code.call(memory_exclusive_write_128);
                 EmitFallbackPinnedLoad();
-                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+                restore_except(HostLoc::RAX);
                 code.ret();
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
 
@@ -216,7 +373,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 for (const auto& [bitsize, callback] : read_callbacks) {
                     code.align();
                     read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+                    save_except(HostLocRegIdx(value_idx));
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                         code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                     }
@@ -229,16 +386,18 @@ void A64EmitX64::GenFastmemFallbacks() {
                     if (value_idx != code.ABI_RETURN.getIdx()) {
                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
                     }
-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+                    restore_except(HostLocRegIdx(value_idx));
                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
                     code.ret();
-                    PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
+                    if (PerfMapEnabled()) {
+                        PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
+                    }
                 }
 
                 for (const auto& [bitsize, callback] : write_callbacks) {
                     code.align();
                     write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStack(code);
+                    save_all();
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
                     } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
@@ -261,15 +420,17 @@ void A64EmitX64::GenFastmemFallbacks() {
                     if (ordered) {
                         code.mfence();
                     }
-                    ABI_PopCallerSaveRegistersAndAdjustStack(code);
+                    restore_all();
                     code.ret();
-                    PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
+                    if (PerfMapEnabled()) {
+                        PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
+                    }
                 }
 
                 for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
                     code.align();
                     exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                    ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+                    save_except(HostLoc::RAX);
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
                         code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
                     } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
@@ -291,9 +452,11 @@ void A64EmitX64::GenFastmemFallbacks() {
                     EmitFallbackPinnedStore();
                     callback.EmitCall(code);
                     EmitFallbackPinnedLoad();
-                    ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+                    restore_except(HostLoc::RAX);
                     code.ret();
-                    PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
+                    if (PerfMapEnabled()) {
+                        PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
+                    }
                 }
             }
         }
@@ -301,7 +464,9 @@ void A64EmitX64::GenFastmemFallbacks() {
 }
 
 #define Axx A64
+#define AxxJSO(field) JSO(field)
 #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"
+#undef AxxJSO
 #undef Axx
 
 void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {

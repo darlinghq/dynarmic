@@ -143,6 +143,7 @@ public:
     U16 ByteReverseHalf(const U16& a);
     U64 ByteReverseDual(const U64& a);
     U32U64 CountLeadingZeros(const U32U64& a);
+    U32U64 ReverseBits(const U32U64& a);
     U32U64 ExtractRegister(const U32U64& a, const U32U64& b, const U8& lsb);
     U32U64 ReplicateBit(const U32U64& a, u8 bit);
     U32U64 MaxSigned(const U32U64& a, const U32U64& b);
@@ -355,6 +356,7 @@ public:
     U16 FPSingleToHalf(const U32& a, FP::RoundingMode rounding);
     U64 FPSingleToDouble(const U32& a, FP::RoundingMode rounding);
     U16 FPToFixedS16(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
+    U32 FPDoubleToInt32Modulo(const U64& a);
     U32 FPToFixedS32(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
     U64 FPToFixedS64(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);
     U16 FPToFixedU16(const U16U32U64& a, size_t fbits, FP::RoundingMode rounding);

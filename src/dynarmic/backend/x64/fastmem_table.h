@@ -179,6 +179,13 @@ public:
         regions.clear();
     }
 
+    // x86sim-retail: the live-translated blocks' entries go, their memory with them; the static image's stay.
+    void ClearDynamic() {
+        std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>>{}.swap(entries);
+        decltype(overflow){}.swap(overflow);
+        sorted = 0;
+    }
+
     size_t size() const { return entries.size() + overflow.size(); }
     void reserve(size_t n) { entries.reserve(n); }
     size_t static_size() const { return static_n; }
