@@ -134,6 +134,9 @@ struct Jit::SharedCode final {
         if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
             ++invalidate_gen;
         }
+        // A block being translated without the lock is in no map yet, so nothing was unlinked for it, but the code it
+        // was read from may have changed: GetBlock compares TranslateGen() before and after and translates again.
+        ++invalidate_requests;
     }
 
     // Every Jit on this cache is outside it (the caller's guarantee): no thread executes the code or returns into it.
@@ -155,6 +158,12 @@ struct Jit::SharedCode final {
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
     u64 invalidate_gen = 0;
+    // Bumped under mutex() on every InvalidateRange, whether or not it unlinked a block (invalidate_gen is bumped only
+    // when one was: it makes every thread drop its RSB and lookup caches).
+    u64 invalidate_requests = 0;
+    // Under mutex(): changes whenever either does (both only grow). A translation made without the lock is used only
+    // if this did not change meanwhile.
+    u64 TranslateGen() const { return invalidate_gen + invalidate_requests; }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
 };
@@ -719,7 +728,7 @@ private:
 
     CodePtr GetBlock(IR::LocationDescriptor current_location) {
         // Shared mode: hold the mutex only for map lookup and Emit. IR Translate/opts run unlocked so
-        // other threads can still LookupBlock/Emit. A concurrent Invalidate bumps invalidate_gen; if it
+        // other threads can still LookupBlock/Emit. A concurrent Invalidate changes TranslateGen(); if it
         // changed while we translated, discard the IR and retry (the map may already have a fresh block).
         std::unique_lock lock{shared->mutex(), std::defer_lock};
         bool interp_decided = false;  // tiered translation: WantInterpret counts each lookup once
@@ -843,7 +852,7 @@ private:
                     }
                 }
             }
-            const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+            const u64 gen_at_miss = conf.shared_translations ? shared->TranslateGen() : 0;
             if (conf.shared_translations) {
                 lock.unlock();
             }
@@ -861,7 +870,7 @@ private:
                         lock.lock();
                         if (auto block = emitter.GetBasicBlock(current_location))
                             return block->entrypoint;
-                        if (shared->invalidate_gen != gen_at_miss) {
+                        if (shared->TranslateGen() != gen_at_miss) {
                             lock.unlock();
                             continue;
                         }
@@ -916,7 +925,7 @@ private:
 
             if (conf.shared_translations) {
                 lock.lock();
-                if (shared->invalidate_gen != gen_at_miss) {
+                if (shared->TranslateGen() != gen_at_miss) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
