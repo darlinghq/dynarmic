@@ -13,6 +13,7 @@
 #include <fmt/ostream.h>
 #include <mcl/assert.hpp>
 #include <mcl/bit_cast.hpp>
+#include <mcl/scope_exit.hpp>
 #include <xbyak/xbyak.h>
 
 #include "dynarmic/backend/x64/abi.h"
@@ -455,6 +456,10 @@ void RegAlloc::HostCall(IR::Inst* result_def,
         return ret;
     }();
 
+    in_host_call = true;
+    SCOPE_EXIT {
+        in_host_call = false;
+    };
     ScratchGpr(ABI_RETURN);
     if (result_def) {
         DefineValueImpl(result_def, ABI_RETURN);
@@ -668,6 +673,14 @@ void RegAlloc::SpillRegister(HostLoc loc) {
         for (const HostLoc r : gpr_order) {
             const bool callee_saved = r == HostLoc::RBX || r == HostLoc::RBP || r == HostLoc::R12 || r == HostLoc::R13 || r == HostLoc::R14;
             if (callee_saved && r != loc && LocInfo(r).IsEmpty()) {
+                Move(r, loc);
+                return;
+            }
+        }
+        // With the callee-saved registers given to pinned guest registers (A64::UserConfig::pinned_regs) there may be
+        // none left: a free caller-saved register still beats a stack slot, except while HostCall clears them all.
+        for (const HostLoc r : gpr_order) {
+            if (!in_host_call && r != loc && LocInfo(r).IsEmpty()) {
                 Move(r, loc);
                 return;
             }

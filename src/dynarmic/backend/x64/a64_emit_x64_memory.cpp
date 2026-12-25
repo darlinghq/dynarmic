@@ -156,9 +156,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (ordered) {
                     code.mfence();
                 }
-                EmitPinnedStore();
+                EmitFallbackPinnedStore();
                 code.call(memory_read_128);
-                EmitPinnedLoad();
+                EmitFallbackPinnedLoad();
                 if (value_idx != 1) {
                     code.movaps(Xbyak::Xmm{value_idx}, xmm1);
                 }
@@ -175,9 +175,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (value_idx != 1) {
                     code.movaps(xmm1, Xbyak::Xmm{value_idx});
                 }
-                EmitPinnedStore();
+                EmitFallbackPinnedStore();
                 code.call(memory_write_128);
-                EmitPinnedLoad();
+                EmitFallbackPinnedLoad();
                 if (ordered) {
                     code.mfence();
                 }
@@ -202,9 +202,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
-                EmitPinnedStore();
+                EmitFallbackPinnedStore();
                 code.call(memory_exclusive_write_128);
-                EmitPinnedLoad();
+                EmitFallbackPinnedLoad();
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
                 code.ret();
                 PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
@@ -223,9 +223,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                     if (ordered) {
                         code.mfence();
                     }
-                    EmitPinnedStore();
+                    EmitFallbackPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
+                    EmitFallbackPinnedLoad();
                     if (value_idx != code.ABI_RETURN.getIdx()) {
                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
                     }
@@ -255,9 +255,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                         }
                     }
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    EmitPinnedStore();
+                    EmitFallbackPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
+                    EmitFallbackPinnedLoad();
                     if (ordered) {
                         code.mfence();
                     }
@@ -288,9 +288,9 @@ void A64EmitX64::GenFastmemFallbacks() {
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
                     code.mov(code.ABI_PARAM4, rax);
                     code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
-                    EmitPinnedStore();
+                    EmitFallbackPinnedStore();
                     callback.EmitCall(code);
-                    EmitPinnedLoad();
+                    EmitFallbackPinnedLoad();
                     ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
                     code.ret();
                     PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
