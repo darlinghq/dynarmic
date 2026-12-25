@@ -140,10 +140,13 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
     }
 
+    // The address must not go to the guest register that the result is hinted to: if the load faults, that one is gone
+    const auto result_hint = std::exchange(ctx.reg_alloc.result_hint, std::nullopt);
     const auto sum = indexed ? std::optional{ctx.UseSum(inst->GetArg(1).GetInst())} : std::nullopt;
     const auto near = !ordered && ctx.folds_addresses && args[1].IsImmediate() ? ctx.reg_alloc.UseNearConstant(args[1].GetImmediateU64()) : std::nullopt;
     const s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
     const Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
+    ctx.reg_alloc.result_hint = result_hint;
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
