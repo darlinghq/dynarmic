@@ -879,9 +879,10 @@ private:
             Optimization::A64CallbackConfigPass(ir_block, conf);
             Optimization::NamingPass(ir_block);
             // The pass keeps every register write that comes before a memory access (it may fault), so the guest state is
-            // exact at the access, which is what check_halt_on_memory_access needs when an access halts.
+            // exact at the access, which is what check_halt_on_memory_access needs when an access halts; with
+            // deferred_register_stores the access's abort path stores the values of the writes it dropped instead.
             if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
-                Optimization::A64GetSetElimination(ir_block);
+                Optimization::A64GetSetElimination(ir_block, conf.deferred_register_stores && conf.check_halt_on_memory_access);
                 Optimization::DeadCodeElimination(ir_block);
             }
             if (conf.HasOptimization(OptimizationFlag::ConstProp)) {

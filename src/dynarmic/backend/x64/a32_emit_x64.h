@@ -113,7 +113,8 @@ protected:
     }
 
     // Memory access helpers
-    void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr, const ExitStores* stores = nullptr);
+    ExitStores CaptureExitStores(A32EmitContext&) const { return {}; }
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>

@@ -112,7 +112,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             if (conf.recompile_on_fastmem_failure) {
                 fastmem_recompile_markers.emplace(loc, *fastmem_marker);
             }
-        } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        } else ctx.deferred_emits.emplace_back([=, this, &ctx, exit_stores = CaptureExitStores(ctx)] {
             code.L(*abort);
             code.call(wrapped_fn);
 
@@ -125,7 +125,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                 fastmem_recompile_markers.emplace(loc, *fastmem_marker);
             }
 
-            EmitCheckMemoryAbort(ctx, inst, end.get());
+            EmitCheckMemoryAbort(ctx, inst, end.get(), &exit_stores);
             code.jmp(*end, code.T_NEAR);
         });
     } else {
@@ -134,10 +134,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, exit_stores = CaptureExitStores(ctx)] {
             code.L(*abort);
             code.call(wrapped_fn);
-            EmitCheckMemoryAbort(ctx, inst, end.get());
+            EmitCheckMemoryAbort(ctx, inst, end.get(), &exit_stores);
             code.jmp(*end, code.T_NEAR);
         });
     }
@@ -214,7 +214,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             if (conf.recompile_on_fastmem_failure) {
                 fastmem_recompile_markers.emplace(loc, *fastmem_marker);
             }
-        } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        } else ctx.deferred_emits.emplace_back([=, this, &ctx, exit_stores = CaptureExitStores(ctx)] {
             code.L(*abort);
             code.call(wrapped_fn);
 
@@ -227,7 +227,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                 fastmem_recompile_markers.emplace(loc, *fastmem_marker);
             }
 
-            EmitCheckMemoryAbort(ctx, inst, end.get());
+            EmitCheckMemoryAbort(ctx, inst, end.get(), &exit_stores);
             code.jmp(*end, code.T_NEAR);
         });
     } else {
@@ -236,10 +236,10 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
-        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        ctx.deferred_emits.emplace_back([=, this, &ctx, exit_stores = CaptureExitStores(ctx)] {
             code.L(*abort);
             code.call(wrapped_fn);
-            EmitCheckMemoryAbort(ctx, inst, end.get());
+            EmitCheckMemoryAbort(ctx, inst, end.get(), &exit_stores);
             code.jmp(*end, code.T_NEAR);
         });
     }

@@ -803,6 +803,13 @@ void RegAlloc::EmitExchange(HostLoc a, HostLoc b) {
     }
 }
 
+size_t RegAlloc::SpillOffset(HostLoc loc) const {
+    ASSERT(HostLocIsSpill(loc));
+    const size_t i = static_cast<size_t>(loc) - static_cast<size_t>(HostLoc::FirstSpill);
+    ASSERT(i < SpillCount);
+    return reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0]);
+}
+
 Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
     ASSERT(HostLocIsSpill(loc));
 

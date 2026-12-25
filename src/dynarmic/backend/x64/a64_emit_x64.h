@@ -375,7 +375,11 @@ protected:
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
-    void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr, const ExitStores* stores = nullptr);
+    // Deferred stores (UserConfig::deferred_register_stores): the pending guest register values of the instruction
+    // being emitted, where they are now, and the code that stores them on its exit path.
+    ExitStores CaptureExitStores(A64EmitContext& ctx) const;
+    void EmitExitStores(const ExitStores& stores);
     void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst);
@@ -392,7 +396,7 @@ protected:
 
     // Terminal instruction emitters
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
-    void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target);
+    void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target, const ExitStores& stores);
     bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::ReturnToDispatch terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;

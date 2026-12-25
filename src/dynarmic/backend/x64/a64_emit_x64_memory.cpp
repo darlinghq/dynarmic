@@ -23,6 +23,7 @@
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/ir/opcodes.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -428,10 +429,13 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
     }
 }
 
-void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
+void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end, const ExitStores* stores) {
     if (!conf.check_halt_on_memory_access) {
         return;
     }
+    // Emitted inline right after the access (a callback): the pending values are where they are now. An out-of-line
+    // stub passes the places they had at the access instead.
+    const ExitStores here = stores ? ExitStores{} : CaptureExitStores(ctx);
 
     Xbyak::Label skip;
 
@@ -443,10 +447,98 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
     } else {
         code.jz(skip, code.T_NEAR);
     }
+    EmitExitStores(stores ? *stores : here);
     code.mov(rax, current_location.PC());
     code.mov(qword[r15 + JSO(pc)], rax);
     code.ForceReturnFromRunCode();
     code.L(skip);
+}
+
+// Deferred stores: the get/set elimination pass (with UserConfig::deferred_register_stores) removed guest register
+// writes that a later write replaces, even when a load, a store or a side exit lies between; each such exit is
+// followed by an A64PendingSet* of the value the register has there. Their uses keep those values alive across the
+// exit, so the places captured here are still valid when the exit path runs (a fastmem fault's stub runs after the
+// fallback, which keeps every register but the loaded value's).
+ExitStores A64EmitX64::CaptureExitStores(A64EmitContext& ctx) const {
+    ExitStores stores;
+    stores.reserve(ctx.pending_sets.size());
+    for (IR::Inst* pending : ctx.pending_sets) {
+        ExitStore s{};
+        IR::Value value;
+        switch (pending->GetOpcode()) {
+        case IR::Opcode::A64PendingSetW:
+            s.guest = static_cast<int>(pending->GetArg(0).GetA64RegRef());
+            s.word = true;
+            value = pending->GetArg(1);
+            break;
+        case IR::Opcode::A64PendingSetX:
+            s.guest = static_cast<int>(pending->GetArg(0).GetA64RegRef());
+            value = pending->GetArg(1);
+            break;
+        default:
+            s.guest = 31;
+            value = pending->GetArg(0);
+            break;
+        }
+        if (value.IsImmediate()) {
+            s.is_imm = true;
+            s.imm = value.GetImmediateAsU64();
+        } else {
+            const auto loc = ctx.reg_alloc.LocationOf(value.GetInst());
+            ASSERT_MSG(loc, "a pending register value must be live at its exit");
+            s.loc = *loc;
+            if (HostLocIsSpill(s.loc)) {
+                s.spill_offset = ctx.reg_alloc.SpillOffset(s.loc);
+            }
+        }
+        stores.push_back(s);
+    }
+    return stores;
+}
+
+// The block is left after these: any register may be clobbered. Values in registers go first, then those in spill
+// slots and immediates through rax (which may itself have held one of the first).
+void A64EmitX64::EmitExitStores(const ExitStores& stores) {
+    for (const int pass : {0, 1}) {
+        for (const ExitStore& s : stores) {
+            const bool in_reg = !s.is_imm && !HostLocIsSpill(s.loc);
+            if (in_reg != (pass == 0)) {
+                continue;
+            }
+            const auto pinned = PinnedHost(s.guest);
+            const size_t off = GuestRegOffset(s.guest);
+            if (in_reg && HostLocIsXMM(s.loc)) {
+                const Xbyak::Xmm x = HostLocToXmm(s.loc);
+                if (pinned) {
+                    s.word ? code.movd(pinned->cvt32(), x) : code.movq(*pinned, x);
+                } else if (s.word) {
+                    code.movd(dword[r15 + off], x);
+                    code.mov(dword[r15 + off + 4], 0);
+                } else {
+                    code.movq(qword[r15 + off], x);
+                }
+                continue;
+            }
+            Xbyak::Reg64 src = rax;
+            if (in_reg) {
+                src = HostLocToReg64(s.loc);
+            } else if (s.is_imm) {
+                code.mov(rax, s.word ? static_cast<u32>(s.imm) : s.imm);
+            } else if (s.word) {
+                code.mov(eax, dword[rsp + s.spill_offset]);
+            } else {
+                code.mov(rax, qword[rsp + s.spill_offset]);
+            }
+            if (pinned) {
+                s.word ? code.mov(pinned->cvt32(), src.cvt32()) : code.mov(*pinned, src);
+            } else if (s.word) {
+                code.mov(dword[r15 + off], src.cvt32());
+                code.mov(dword[r15 + off + 4], 0);
+            } else {
+                code.mov(qword[r15 + off], src);
+            }
+        }
+    }
 }
 
 }  // namespace Dynarmic::Backend::X64

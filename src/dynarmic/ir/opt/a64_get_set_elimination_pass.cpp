@@ -4,6 +4,8 @@
  */
 
 #include <array>
+#include <iterator>
+#include <vector>
 
 #include <mcl/stdint.hpp>
 
@@ -16,7 +18,33 @@
 
 namespace Dynarmic::Optimization {
 
-void A64GetSetElimination(IR::Block& block) {
+namespace {
+
+// A plain guest load or store: with deferred stores, its out-of-line abort path stores the pending register values
+// (A64PendingSet*), so it need not keep the register writes before it.
+bool IsDeferrableExit(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64ReadMemory32:
+    case IR::Opcode::A64ReadMemory64:
+    case IR::Opcode::A64ReadMemory128:
+    case IR::Opcode::A64WriteMemory8:
+    case IR::Opcode::A64WriteMemory16:
+    case IR::Opcode::A64WriteMemory32:
+    case IR::Opcode::A64WriteMemory64:
+    case IR::Opcode::A64WriteMemory128:
+    case IR::Opcode::A64SideExitIf:
+    case IR::Opcode::A64SideExitIfBit:
+        return true;
+    default:
+        return false;
+    }
+}
+
+}  // namespace
+
+void A64GetSetElimination(IR::Block& block, bool defer_stores) {
     using Iterator = IR::Block::iterator;
 
     enum class TrackingType {
@@ -34,6 +62,10 @@ void A64GetSetElimination(IR::Block& block) {
         TrackingType tracking_type;
         bool set_instruction_present = false;
         Iterator last_set_instruction;
+        // Deferred stores: the exits (loads, stores, side exits) passed since last_set_instruction. When a later write
+        // replaces that one, it is removed, and each of these exits gets an A64PendingSet* of its value right after it:
+        // the value the guest register has should the exit leave the block there.
+        std::vector<Iterator> exits_passed;
     };
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
@@ -42,9 +74,29 @@ void A64GetSetElimination(IR::Block& block) {
 
     const auto do_set = [&block](RegisterInfo& info, IR::Value value, Iterator set_inst, TrackingType tracking_type) {
         if (info.set_instruction_present) {
+            if (!info.exits_passed.empty()) {
+                IR::Inst& old_set = *info.last_set_instruction;
+                for (const Iterator exit : info.exits_passed) {
+                    const Iterator after = std::next(exit);
+                    switch (old_set.GetOpcode()) {
+                    case IR::Opcode::A64SetW:
+                        block.PrependNewInst(after, IR::Opcode::A64PendingSetW, {old_set.GetArg(0), old_set.GetArg(1)});
+                        break;
+                    case IR::Opcode::A64SetX:
+                        block.PrependNewInst(after, IR::Opcode::A64PendingSetX, {old_set.GetArg(0), old_set.GetArg(1)});
+                        break;
+                    case IR::Opcode::A64SetSP:
+                        block.PrependNewInst(after, IR::Opcode::A64PendingSetSP, {old_set.GetArg(0)});
+                        break;
+                    default:
+                        UNREACHABLE();
+                    }
+                }
+            }
             info.last_set_instruction->Invalidate();
             block.Instructions().erase(info.last_set_instruction);
         }
+        info.exits_passed.clear();
 
         info.register_value = value;
         info.tracking_type = tracking_type;
@@ -94,10 +146,23 @@ void A64GetSetElimination(IR::Block& block) {
         // JIT state (a crash reporter's report; .NET NativeAOT unwinds from it to throw a NullReferenceException): every
         // write before the access stays, as before a side exit. A dropped one left e.g. sp of the caller with fp of the
         // new frame (a prologue's sub sp, later replaced by the epilogue's add), and the managed unwinder lost the frame.
-        if (inst->IsMemoryReadOrWrite()) {
-            for (auto& r : reg_info) r.set_instruction_present = false;
+        //
+        // Deferred stores (defer_stores): a plain load or store, and a side exit, store the general-purpose registers'
+        // pending values on their way out of the block instead (the backend's abort path and the side exit's taken
+        // path), so the writes before them may still be replaced. Vector registers and NZCV keep their writes.
+        const bool deferrable_exit = defer_stores && IsDeferrableExit(*inst);
+        if (deferrable_exit) {
+            for (auto& r : reg_info) {
+                if (r.set_instruction_present) r.exits_passed.push_back(inst);
+            }
+            if (sp_info.set_instruction_present) sp_info.exits_passed.push_back(inst);
+            for (auto& r : vec_info) r.set_instruction_present = false;
+            nzcv_info.set_instruction_present = false;
+        } else if (inst->IsMemoryReadOrWrite()) {
+            for (auto& r : reg_info) { r.set_instruction_present = false; r.exits_passed.clear(); }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
+            sp_info.exits_passed.clear();
             nzcv_info.set_instruction_present = false;
         }
         switch (inst->GetOpcode()) {
@@ -175,8 +240,11 @@ void A64GetSetElimination(IR::Block& block) {
         case IR::Opcode::A64SideExitIfBit: {
             // x86Sim: a side exit leaves for another block, which reads the guest state from the JIT state: every
             // write before it stays (a later write to the same register no longer replaces it). The values are still
-            // known to the instructions after it (the exit not taken).
-            for (auto& r : reg_info) r.set_instruction_present = false;
+            // known to the instructions after it (the exit not taken). With deferred stores, see above.
+            if (deferrable_exit) {
+                break;
+            }
+            for (auto& r : reg_info) { r.set_instruction_present = false; r.exits_passed.clear(); }
             for (auto& r : vec_info) r.set_instruction_present = false;
             sp_info.set_instruction_present = false;
             nzcv_info.set_instruction_present = false;

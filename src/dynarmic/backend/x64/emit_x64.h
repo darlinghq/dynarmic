@@ -68,7 +68,21 @@ struct EmitContext {
     IR::Block& block;
 
     std::vector<std::function<void()>> deferred_emits;
+    /// Deferred stores: the A64PendingSet* right after the instruction being emitted (the guest register values
+    /// its exit path stores, A64::UserConfig::deferred_register_stores).
+    std::vector<IR::Inst*> pending_sets;
 };
+
+/// Deferred stores: where the value a guest register has on one exit path is, captured when the exit is emitted.
+struct ExitStore {
+    int guest;    ///< 0-30: Xn/Wn, 31: SP
+    bool word;    ///< a W write: the low 32 bits, zero-extended
+    bool is_imm;
+    u64 imm;
+    HostLoc loc;
+    size_t spill_offset;  ///< from rsp, when loc is a spill slot
+};
+using ExitStores = std::vector<ExitStore>;
 
 using SharedLabel = std::shared_ptr<Xbyak::Label>;
 

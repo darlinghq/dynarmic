@@ -569,6 +569,9 @@ bool Inst::MayHaveSideEffects() const {
         || op == Opcode::CallHostFunction
         || op == Opcode::A64SideExitIf
         || op == Opcode::A64SideExitIfBit
+        || op == Opcode::A64PendingSetW
+        || op == Opcode::A64PendingSetX
+        || op == Opcode::A64PendingSetSP
         || op == Opcode::A64DataCacheOperationRaised
         || op == Opcode::A64InstructionCacheOperationRaised
         || IsSetCheckBitOperation()

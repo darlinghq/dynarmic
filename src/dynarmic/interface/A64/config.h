@@ -366,6 +366,12 @@ struct UserConfig {
     /// Side exits only for branches to a later address than the block's start (A64::TranslationOptions)
     bool side_exits_forward_only = false;
 
+    /// Deferred register stores (needs check_halt_on_memory_access): a guest register write that a later write in the
+    /// same block replaces is dropped even when a load, a store or a side exit lies between them. Those store the
+    /// register's value only on their way out of the block (a memory abort, the side exit taken), so the guest state
+    /// stays exact wherever the block is left, and the hot path keeps one store per register.
+    bool deferred_register_stores = false;
+
     /// x86Sim: tiered translation: a block runs in the interpreter (backend/x64/a64_interp.h) its first this many
     /// times and is translated after that (0: always translated)
     std::size_t interpret_threshold = 0;

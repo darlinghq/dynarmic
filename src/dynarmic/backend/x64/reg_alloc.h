@@ -149,6 +149,10 @@ public:
 
     void EmitVerboseDebuggingOutput();
 
+    /// Deferred stores: where a live value is now, and the offset from rsp of a spill slot.
+    std::optional<HostLoc> LocationOf(const IR::Inst* value) const { return ValueLocation(value); }
+    size_t SpillOffset(HostLoc loc) const;
+
     /// x86Sim: when set, HostCall marks *host_call_flag so A64 persistable-cache can exclude the block.
     void SetHostCallFlag(bool* flag) { host_call_flag = flag; }
 

@@ -278,6 +278,9 @@ bool KeepsHostFlags(IR::Opcode op) {
     case IR::Opcode::A64SetW:
     case IR::Opcode::A64SetX:
     case IR::Opcode::A64SetSP:
+    case IR::Opcode::A64PendingSetW:
+    case IR::Opcode::A64PendingSetX:
+    case IR::Opcode::A64PendingSetSP:
     case IR::Opcode::ConditionalSelect32:
     case IR::Opcode::ConditionalSelect64:
         return true;
@@ -394,6 +397,16 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
                               prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
                               (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
 
+        // Deferred stores: the values the exit path of this instruction stores (A64PendingSet* right after it)
+        ctx.pending_sets.clear();
+        for (auto next = std::next(iter); next != block.end(); ++next) {
+            const IR::Opcode op = next->GetOpcode();
+            if (op != IR::Opcode::A64PendingSetW && op != IR::Opcode::A64PendingSetX && op != IR::Opcode::A64PendingSetSP) {
+                break;
+            }
+            ctx.pending_sets.push_back(&*next);
+        }
+
         // Call the relevant Emit* member function.
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
@@ -429,6 +442,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
 
     reg_alloc.AssertNoMoreUses();
+    ctx.pending_sets.clear();  // the deferred emits capture theirs when their instruction is emitted
 
     if (conf.enable_cycle_counting) {
         EmitAddCycles(block.CycleCount());
@@ -2467,7 +2481,8 @@ CodePtr A64EmitX64::EmitInterpStub(const void* fn) {
 // terminal emits it (patchable, with the halt check of a backward link); it may clobber anything, since the block is
 // left there. The path not taken jumps over it and keeps every register: RAX, EmitCond's and the link's scratch, is
 // reserved first so no live value is in it.
-void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target) {
+void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target, const ExitStores& stores) {
+    EmitExitStores(stores);
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
@@ -2479,9 +2494,13 @@ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     ASSERT(cond != IR::Cond::AL && cond != IR::Cond::NV);
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // a mov at most: the host flags (host_flags_hold_nzcv) survive
-    // EQ/NE, CS/CC, ... GT/LE: the inverse condition is the pair's other half
+    const ExitStores stores = CaptureExitStores(ctx);
+    // EQ/NE, CS/CC, ... GT/LE: the inverse condition is the pair's other half. The exit stores can make the taken
+    // path longer than a short jump reaches.
+    code.setDefaultJmpNEAR(!stores.empty());
     Xbyak::Label stay = EmitCond(static_cast<IR::Cond>(static_cast<int>(cond) ^ 1));
-    EmitSideExitLink(ctx, target);
+    code.setDefaultJmpNEAR(false);
+    EmitSideExitLink(ctx, target, stores);
     code.L(stay);
 }
 
@@ -2491,6 +2510,7 @@ void A64EmitX64::EmitA64SideExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[2].GetImmediateU64()};
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();  // (movs at most: the flags survive)
+    const ExitStores stores = CaptureExitStores(ctx);
     Xbyak::Label stay;
     // ZF = the bit when it comes from the IsZero right before (its test), else ZF = !bit
     const bool zf_set_when_bit = side_exit_zf_is_bit;
@@ -2502,8 +2522,21 @@ void A64EmitX64::EmitA64SideExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         code.jz(stay, code.T_NEAR);
     }
-    EmitSideExitLink(ctx, target);
+    EmitSideExitLink(ctx, target, stores);
     code.L(stay);
+}
+
+// Deferred stores: no code. Their uses keep the values alive across the exit before them, whose exit path stores them.
+void A64EmitX64::EmitA64PendingSetW(A64EmitContext& ctx, IR::Inst* inst) {
+    ctx.reg_alloc.GetArgumentInfo(inst);
+}
+
+void A64EmitX64::EmitA64PendingSetX(A64EmitContext& ctx, IR::Inst* inst) {
+    ctx.reg_alloc.GetArgumentInfo(inst);
+}
+
+void A64EmitX64::EmitA64PendingSetSP(A64EmitContext& ctx, IR::Inst* inst) {
+    ctx.reg_alloc.GetArgumentInfo(inst);
 }
 
 void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
