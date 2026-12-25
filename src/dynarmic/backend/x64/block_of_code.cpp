@@ -427,8 +427,10 @@ void BlockOfCode::DisableWriting() {
 void BlockOfCode::BeginCold(size_t bytes) {
     constexpr size_t kColdPage = 4096;
     hot_cur = getCurr<const u8*>();
-    // (a page in the other region, after a switch to the overflow region or back, may be out of reach)
-    if (!cold_cur || cold_cur + bytes > cold_end || !InRel32Reach(hot_cur, cold_cur)) {
+    // A page further away is not used again: a saved image keeps a link's distance to its stub in 24 bits (after much code
+    // with no rarely run parts, or a switch to the overflow region or back)
+    const s64 far = reinterpret_cast<s64>(hot_cur) - reinterpret_cast<s64>(cold_cur);
+    if (!cold_cur || cold_cur + bytes > cold_end || far >= (s64{1} << 22) || far <= -(s64{1} << 22)) {
         cold_cur = hot_cur;
         cold_end = cold_cur + std::max(kColdPage, bytes);
         hot_cur = cold_end;

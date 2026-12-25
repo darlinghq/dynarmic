@@ -6,6 +6,7 @@
 // translations, guest address == host address without a check, four pinned registers), against plain models of the instructions.
 
 #include <array>
+#include <cstdio>
 #include <optional>
 #include <vector>
 
@@ -384,4 +385,38 @@ TEST_CASE("x86Sim: rbit, alone and with the clz of its result", "[a64][x86sim]")
         CHECK(phone.jit->GetRegister(5) == reversed(64));
         CHECK(phone.jit->GetRegister(6) == trailing(64));
     }
+}
+
+TEST_CASE("x86Sim: a block translated after much code without rarely run parts can be saved", "[a64][x86sim]") {
+    // A link's stub lies in a page for rarely run code, and a saved image keeps its distance in 24 bits. Blocks that only
+    // compute and return have no such part, so after 8 MB of them the page of the first link was far behind the next one.
+    constexpr u32 kB2 = 0x14000002, kRet = 0xD65F03C0;
+    constexpr size_t kBlock = 256, kBlocks = 16000;
+    Phone phone;
+    auto& code = phone.env.code;
+    code = {kB2, kSvc, kSvc, kSvc};  // b to the next svc: a link
+    const u64 stop = kCode + 8;
+    for (size_t b = 0; b < kBlocks; b++) {
+        for (size_t i = 0; i + 1 < kBlock; i++) {
+            code.push_back(i & 1 ? 0x93C10421 : 0x91000021 | static_cast<u32>((b * 7 + i) & 0xFFF) << 10);  // ror x1, x1, #1; add x1, x1, #imm
+        }
+        code.push_back(kRet);
+    }
+    const u64 last = kCode + code.size() * 4;
+    code.insert(code.end(), {kB2, kSvc, kSvc});
+    phone.conf.code_cache_size = 256 << 20;
+    phone.Start();
+    phone.Run(kCode);
+    const u64 begin = A64::Jit::ChunkCodeEnd(*phone.shared);
+    size_t b = 0;
+    for (; b < kBlocks && A64::Jit::ChunkCodeEnd(*phone.shared) - begin < (u64{12} << 20); b++) {
+        phone.jit->SetRegister(30, stop);
+        phone.Run(kCode + 16 + b * kBlock * 4);
+    }
+    REQUIRE(b < kBlocks);
+    phone.Run(last);
+    static const u8 uuid[16]{1};
+    const char* const path = "x86sim_codegen_cold.bin";
+    CHECK(A64::Jit::SavePersistentCache(*phone.shared, path, uuid, 1, kCode, kCode + code.size() * 4) > 0);
+    std::remove(path);
 }
