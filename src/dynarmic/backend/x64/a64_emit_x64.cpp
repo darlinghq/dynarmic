@@ -2183,13 +2183,15 @@ std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> A64Emit
 
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
     // Loaded blocks armed for this memory are not registered on lookup any more: it may hold other code now.
+    tsl::robin_set<IR::LocationDescriptor> loaded;
     for (const auto& r : ranges) {
         const u64 first = boost::icl::first(r), last = boost::icl::last(r);
         if (first <= last) {
-            DropCachedBlocks(first, last == ~u64{0} ? last : last + 1, true);
+            DropCachedBlocks(first, last == ~u64{0} ? last : last + 1, true, &loaded);
         }
     }
     auto locations = block_ranges.InvalidateRanges(ranges);
+    locations.insert(loaded.begin(), loaded.end());
     if (static_image.active) {
         // static blocks cover one guest insn [pc, pc+3], as block_ranges did for loaded blocks
         for (const auto& r : ranges) {
