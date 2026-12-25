@@ -1862,6 +1862,39 @@ TEST_CASE("A64: rand1", "[a64]") {
     REQUIRE(jit.GetRegister(30) == 0x9a5d96aa066e5c39);
 }
 
+TEST_CASE("A64: values that make room for a rounding of a NaN are kept", "[a64]") {
+    A64TestEnv env;
+    A64::Jit jit{A64::UserConfig{.callbacks = &env}};
+
+    const auto add_all = [&] {
+        for (u32 i = 0; i < 20; i++) {
+            env.code_mem.emplace_back(0x4EE08400 | 30 << 16 | i << 5 | i);  // ADD Vi.2D, Vi.2D, V30.2D
+        }
+    };
+    for (const u32 round : {0x1E244000u, 0x1E24C000u, 0x1E644000u, 0x1E64C000u}) {  // FRINTN, FRINTP; single, double
+        env.code_mem.clear();
+        jit.ClearCache();
+        add_all();
+        env.code_mem.emplace_back(round | 29 << 5 | 28);
+        add_all();
+        env.code_mem.emplace_back(0x14000000);  // B .
+
+        jit.SetPC(0);
+        jit.SetVector(29, {round & 0x00400000 ? 0x7FF8000000000001ull : 0x7FC00001ull, 0});
+        jit.SetVector(30, {1, 2});
+        for (u32 i = 0; i < 20; i++) {
+            jit.SetVector(i, {i * 0x100, i * 0x10000});
+        }
+        env.ticks_left = env.code_mem.size();
+        jit.Run();
+
+        for (u32 i = 0; i < 20; i++) {
+            CHECK(jit.GetVector(i) == Vector{i * 0x100 + 2, i * 0x10000 + 4});
+        }
+        CHECK(jit.GetVector(28) == jit.GetVector(29));
+    }
+}
+
 TEST_CASE("A64: rand2", "[a64][.]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{.callbacks = &env, .fastmem_pointer = 0xffffffff00000000}};

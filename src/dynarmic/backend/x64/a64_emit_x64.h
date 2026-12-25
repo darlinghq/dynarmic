@@ -10,6 +10,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -113,8 +114,9 @@ public:
     size_t ActivateCachedRange(u64 lo, u64 hi);
     /// The armed loaded block for location, registered now; nullptr when there is none. Not while emitting.
     CodePtr ActivateCachedBlock(IR::LocationDescriptor location);
-    /// Some loaded blocks wait for their first lookup (a hint without the lock: ActivateCachedBlock decides)
-    bool HasArmedCachedBlocks() const { return __atomic_load_n(&cached_armed, __ATOMIC_RELAXED) != 0; }
+    /// Whether a loaded block for location waits for its first lookup (a hint without the lock: ActivateCachedBlock
+    /// decides)
+    bool CachedBlockWaiting(IR::LocationDescriptor location) const;
     void DiscardCachedRange(u64 lo, u64 hi);
     /// Image regions (Jit::BeginImageRegion and friends): code at a fixed offset of the image area, saved and loaded
     /// on its own, with its constants in a slice of the constant pool.
@@ -135,6 +137,8 @@ public:
     };
     /// Persistable blocks translated since the cache was created or last emptied.
     u64 ImageCacheGrowth() const { return image_cache_growth; }
+    /// Those of blocks with code in ranges, since the last load or save.
+    u64 ImageCacheGrowth(const std::vector<std::pair<u64, u64>>& ranges) const;
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
@@ -381,6 +385,7 @@ protected:
     const LoadedRegion* RegionAt(u64 rip) const;
     LoadedRegion* RegionForGuest(u64 pc);
     CodePtr ActivateRegionBlock(IR::LocationDescriptor location, u64 pc);
+    bool InImageRegion(u64 desc);
     void UnloadImageRegions();
     // The host values code in the image area loads from the prelude (GenImageSlots), by RelocKind
     u64* image_slots = nullptr;
@@ -419,8 +424,24 @@ protected:
     u32 cached_max_guest_bytes = 0;
     size_t cached_armed = 0;
     u64 image_cache_growth = 0;
+    u64 image_cache_end = 0;  // where the code of the last load or save ends
     void ClearImageCache();
-    void DropCachedBlocks(u64 lo, u64 hi, bool armed_only);
+    void DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered);
+    // The tables of the loaded blocks, for CachedBlockWaiting
+    struct CachedIndex {
+        struct Region {
+            u64 guest_lo, guest_hi;
+            const RegionBlock* blocks;
+            size_t n_blocks;
+            const u8* state;
+        };
+        std::vector<Region> regions;  // sorted by guest_lo
+        const CachedBlock* blocks = nullptr;
+        size_t n_blocks = 0;
+    };
+    std::atomic<const CachedIndex*> cached_index{nullptr};
+    std::vector<std::unique_ptr<const CachedIndex>> cached_indexes;
+    void PublishCachedIndex();
     u64 PreludeLayoutHash() const;
     void CurrentRelocBases(u64* bases) const;  // RelocKind::Count entries
     void EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vector<const void*> sites);
