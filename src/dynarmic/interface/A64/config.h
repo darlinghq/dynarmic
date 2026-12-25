@@ -404,6 +404,8 @@ struct UserConfig {
     /// Whether a compare may leave the guest's NZCV as it was when the guest code after the block (as far as it is looked at)
     /// does not read it. Off: NZCV is right at the end of every block, and nothing is assumed about how code uses it: a block
     /// only leaves out what it overwrites itself. With shared_translations.
+    /// On: MemoryReadCode is also called while the lock of the shared translations is held, so it must not wait for a thread
+    /// that invalidates translations.
     bool flags_look_ahead = true;
 
     /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a

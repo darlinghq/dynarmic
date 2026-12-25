@@ -3904,6 +3904,9 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
     }
     // the block's guest code has an ldp x29, x30, [sp...] (FlagsUnreadAt)
     const auto restores_frame = [&] {
+        if (!conf.flags_look_ahead) {
+            return false;  // nobody asks, and no guest code is read here (UserConfig::flags_look_ahead)
+        }
         for (u64 pc = ctx.Location().PC(), end = A64::LocationDescriptor{ctx.block.EndLocation()}.PC(); pc < end; pc += 4) {
             if (const auto word = conf.callbacks->MemoryReadCode(pc); word && (*word & 0x7E40'7FFF) == 0x2840'7BFD) {
                 return true;
