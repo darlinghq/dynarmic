@@ -55,7 +55,8 @@ HostFeature GetHostFeatures();
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
 public:
-    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
+    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp,
+                size_t image_area_size = 0);
     BlockOfCode(const BlockOfCode&) = delete;
     ~BlockOfCode();
 
@@ -179,7 +180,18 @@ public:
     size_t OverflowUsed() const;
     const u8* OverflowBase() const { return overflow_top; }
     /// x86Sim: end of the code written in the main region (getCurr() until the switch to the overflow region)
-    const u8* MainCodeEnd() const { return in_overflow ? main_end : getCurr<const u8*>(); }
+    const u8* MainCodeEnd() const { return in_overflow || in_image ? main_end : getCurr<const u8*>(); }
+    /// Image area (UserConfig::image_area_size): reserved directly below the main region, at the same distance from
+    /// the prelude in every process, for regions of translations at fixed offsets (Jit::LoadImageRegion). Null when
+    /// none was asked for or the range below the main region was taken.
+    u8* ImageAreaBase() const { return image_top; }
+    size_t ImageAreaSize() const { return image_size; }
+    bool InImageArea(const void* p) const {
+        const u8* q = static_cast<const u8*>(p);
+        return image_top && q >= image_top && q < image_top + image_size;
+    }
+    /// While code is emitted into the image area, SpaceRemaining() counts up to this end.
+    void SetImageLimit(const u8* limit) { image_limit = limit; }
     /// x86Sim: whether a rel32 jump at `from` can reach `to`
     static bool InRel32Reach(const void* from, const void* to) {
         const s64 d = reinterpret_cast<s64>(to) - reinterpret_cast<s64>(from);
@@ -191,6 +203,7 @@ public:
     size_t GetConstantPoolUsedBytes() const { return constant_pool.UsedBytes(); }
     size_t GetConstantPoolTotalBytes() const { return constant_pool.TotalBytes(); }
     void RestoreConstantPool(const u8* data, size_t used_bytes) { constant_pool.Restore(data, used_bytes); }
+    ConstantPool& GetConstantPool() { return constant_pool; }
     void SetConstantPoolInsertionOffset(size_t bytes) { constant_pool.SetInsertionOffset(bytes); }
 
     const void* GetReturnFromRunCodeAddress() const {
@@ -248,6 +261,7 @@ private:
 
     // x86Sim: regions (Xbyak's top_ / maxSize_ follow the current one; SetCodePtr selects by address)
     void SelectRegion(bool overflow);
+    void SelectImageArea();
     u8* main_top = nullptr;
     size_t main_max = 0;
     u8* overflow_top = nullptr;
@@ -257,6 +271,10 @@ private:
     const u8* main_end = nullptr;
     const u8* slab_lo = nullptr;  // the overflow slab in use
     const u8* slab_hi = nullptr;
+    u8* image_top = nullptr;
+    size_t image_size = 0;
+    const u8* image_limit = nullptr;
+    bool in_image = false;
 
 #ifdef _WIN32
     size_t committed_size = 0;

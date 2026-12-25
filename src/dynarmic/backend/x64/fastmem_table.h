@@ -81,6 +81,25 @@ public:
             const u64 resume = fault + e.delta;
             f(fault, FastmemPatchInfo{resume, e.cb == kLoadedResume ? resume : loaded_callbacks[e.cb]});
         }
+        for (const auto& r : regions) {
+            for (const StaticEntry* e_ = r.entries; e_ != r.entries + r.n; ++e_) {
+                const StaticEntry& e = *e_;
+                if (e.cb != kLoadedResume && e.cb >= r.callbacks.size()) {
+                    continue;
+                }
+                const u64 fault = r.base + e.off;
+                const u64 resume = fault + e.delta;
+                f(fault, FastmemPatchInfo{resume, e.cb == kLoadedResume ? resume : r.callbacks[e.cb]});
+            }
+        }
+    }
+
+    // Sites of a region of code loaded on its own ([base, base + size), Jit::LoadImageRegion), like the loaded ones,
+    // sorted by offset. The entries stay where they are (in the region file's mapping) until RemoveRegions.
+    void AddRegion(u64 rbase, u64 rsize, const StaticEntry* e, size_t n, std::vector<u64> cbs) {
+        Region r{rbase, rsize, e, n, std::move(cbs)};
+        const auto it = std::upper_bound(regions.begin(), regions.end(), rbase, [](u64 b, const Region& x) { return b < x.base; });
+        regions.insert(it, std::move(r));
     }
 
     const FastmemPatchInfo* Lookup(u64 fault) {
@@ -95,6 +114,19 @@ public:
                 const u64 resume = fault + it->delta;
                 found = FastmemPatchInfo{resume, it->cb == kLoadedResume ? resume : loaded_callbacks[it->cb]};
                 return &found;
+            }
+        }
+        if (!regions.empty()) {
+            auto r = std::upper_bound(regions.begin(), regions.end(), fault, [](u64 f, const Region& x) { return f < x.base; });
+            if (r != regions.begin() && fault - std::prev(r)->base < std::prev(r)->size) {
+                const Region& region = *std::prev(r);
+                const u32 off = static_cast<u32>(fault - region.base);
+                const StaticEntry* it = std::lower_bound(region.entries, region.entries + region.n, off, [](const StaticEntry& e, u32 o) { return e.off < o; });
+                if (it != region.entries + region.n && it->off == off && (it->cb == kLoadedResume || it->cb < region.callbacks.size())) {
+                    const u64 resume = fault + it->delta;
+                    found = FastmemPatchInfo{resume, it->cb == kLoadedResume ? resume : region.callbacks[it->cb]};
+                    return &found;
+                }
             }
         }
         if (static_n && fault >= static_base && fault - static_base <= 0xFFFFFFFFu) {
@@ -144,6 +176,7 @@ public:
         loaded_entries.clear();
         loaded_entries.shrink_to_fit();
         loaded_callbacks.clear();
+        regions.clear();
     }
 
     size_t size() const { return entries.size() + overflow.size(); }
@@ -153,6 +186,13 @@ public:
     size_t MemoryBytes() const { return entries.capacity() * sizeof(Entry) + overflow.bucket_count() * 32 + callbacks.capacity() * 8; }
 
 private:
+    struct Region {
+        u64 base, size;
+        const StaticEntry* entries;
+        size_t n;
+        std::vector<u64> callbacks;
+    };
+    std::vector<Region> regions;
     struct Entry {
         u32 off;
         u16 delta;

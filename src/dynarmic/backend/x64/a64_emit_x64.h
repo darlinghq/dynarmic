@@ -116,6 +116,23 @@ public:
     /// Some loaded blocks wait for their first lookup (a hint without the lock: ActivateCachedBlock decides)
     bool HasArmedCachedBlocks() const { return __atomic_load_n(&cached_armed, __ATOMIC_RELAXED) != 0; }
     void DiscardCachedRange(u64 lo, u64 hi);
+    /// Image regions (Jit::BeginImageRegion and friends): code at a fixed offset of the image area, saved and loaded
+    /// on its own, with its constants in a slice of the constant pool.
+    bool BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off, u64 pool_size);
+    u64 ImageRegionUsed() const;
+    size_t SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id);
+    void EndImageRegion();
+    size_t LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id);
+    // Entries of a region file's block and link tables
+    struct RegionBlock {
+        u64 desc;
+        u32 off, size, guest_bytes, pad;
+    };
+    struct RegionLink {
+        u64 target;
+        u32 site_off;
+        u8 kind, pad[3];
+    };
     /// Persistable blocks translated since the cache was created or last emptied.
     u64 ImageCacheGrowth() const { return image_cache_growth; }
 
@@ -272,6 +289,7 @@ protected:
     }
     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     void GenTerminalHandlers();
+    void GenImageSlots();
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
@@ -338,6 +356,39 @@ protected:
     u64 loaded_sites_base = 0;
     std::vector<LoadedMarker> loaded_markers;
     std::vector<LoadedRestart> loaded_restarts;
+    // A loaded image region: its code is mapped from the file (pages are read when they run, and shared with other
+    // processes until one is written), its tables are read from the file where they are mapped, sorted, when they
+    // are needed. Offsets are from base.
+    struct LoadedRegion {
+        u64 base, size, mapped;
+        u64 pool_off, pool_size;
+        u64 guest_lo, guest_hi;  // the guest code of its blocks
+        u32 max_guest_bytes;
+        const RegionBlock* blocks;  // sorted by guest PC
+        size_t n_blocks;
+        const RegionLink* links;  // sorted by site
+        size_t n_links;
+        const LoadedMarker* markers;  // sorted by site
+        size_t n_markers;
+        const LoadedRestart* restarts;  // sorted by site
+        size_t n_restarts;
+        std::vector<u8> state;  // CachedBlock::State of each block
+        void* tables;           // mapping of the file's tables
+        size_t tables_size;
+    };
+    std::vector<LoadedRegion> loaded_regions;  // sorted by base
+    std::vector<std::pair<u64, size_t>> regions_by_guest;  // (guest_lo, index into loaded_regions), sorted
+    const LoadedRegion* RegionAt(u64 rip) const;
+    LoadedRegion* RegionForGuest(u64 pc);
+    CodePtr ActivateRegionBlock(IR::LocationDescriptor location, u64 pc);
+    void UnloadImageRegions();
+    // The host values code in the image area loads from the prelude (GenImageSlots), by RelocKind
+    u64* image_slots = nullptr;
+    // Relocations of code emitted into the image area (host address of the immediate)
+    std::vector<std::pair<u64, RelocKind>> image_relocs;
+    // The image region code is being emitted into (BeginImageRegion), or null
+    const u8* image_region_begin = nullptr;
+    u64 image_region_pool_off = 0;
     std::optional<DoNotFastmemMarker> FindRecompileMarker(u64 rip) const;
     std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> FindAtomicRestart(u64 rip) const;
     bool AtomicRestart() const;
@@ -352,7 +403,7 @@ protected:
             Active,   // registered (block_descriptors has it)
         };
         u64 desc;
-        u32 off;
+        u64 ep;  // host address of the code
         u32 size;
         u32 guest_bytes;
         State state;
@@ -360,7 +411,7 @@ protected:
     static u64 CachedPC(const CachedBlock& b) { return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC(); }
     struct CachedLink {
         u64 target;
-        u32 site_off;
+        u64 site;  // host address
         u8 kind;
     };
     std::vector<CachedBlock> cached_blocks;
@@ -371,6 +422,7 @@ protected:
     void ClearImageCache();
     void DropCachedBlocks(u64 lo, u64 hi, bool armed_only);
     u64 PreludeLayoutHash() const;
+    void CurrentRelocBases(u64* bases) const;  // RelocKind::Count entries
     void EmitAtomicRestart(A64EmitContext& ctx, IR::Inst* inst, std::vector<const void*> sites);
     std::optional<FakeCall> AtomicRestartCallback(u64 rip);
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
