@@ -134,21 +134,33 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, result);
 }
 
-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned) {
+// host_flags_hold_nzcv: on entry, whether the host flags are the guest NZCV (EmitX64::host_flags_hold_nzcv); on return,
+// whether they still are.
+static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, bool& host_flags_hold_nzcv) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const IR::Cond cond = args[0].GetImmediateCond();
+    // With the guest NZCV still in the host flags (CF the guest's C), every condition but HI and LS (C and Z
+    // together, which x86 combines the other way round) is one CMOVcc on them. Loading an operand must then not
+    // change the flags: the register allocator materialises an immediate 0 with XOR.
+    const auto is_zero = [](const Argument& arg) { return arg.IsImmediate() && arg.GetImmediateU64() == 0; };
+    const bool use_host_flags = host_flags_hold_nzcv && cond != IR::Cond::HI && cond != IR::Cond::LS &&
+                                !is_zero(args[1]) && !is_zero(args[2]);
     const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX).cvt32();
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
-    if (nzcv_pinned) {
-        code.mov(nzcv, *nzcv_pinned);
-    } else {
-        code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    if (!use_host_flags) {
+        if (nzcv_pinned) {
+            code.mov(nzcv, *nzcv_pinned);
+        } else {
+            code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        }
+
+        code.LoadRequiredFlagsForCondFromRax(cond);
+        host_flags_hold_nzcv = false;
     }
 
-    code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
-
-    switch (args[0].GetImmediateCond()) {
+    switch (cond) {
     case IR::Cond::EQ:
         code.cmovz(else_, then_);
         break;
@@ -203,15 +215,15 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
 }
 
 void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv);
 }
 
 void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv);
 }
 
 void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned);
+    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv);
 }
 
 static void EmitExtractRegister(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit_size) {

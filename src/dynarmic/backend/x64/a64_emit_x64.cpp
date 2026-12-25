@@ -264,6 +264,30 @@ std::string A64EmitX64::BlockCountHistogram() {
     return s;
 }
 
+
+namespace {
+
+// Instructions whose code is only moves between host registers, the stack and the JIT state, so the host flags stay
+// as they were. The register allocator's moves leave them too; it loads an immediate 0 with XOR, but these
+// instructions store immediates directly or load them with MOV.
+bool KeepsHostFlags(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::A64GetX:
+    case IR::Opcode::A64GetSP:
+    case IR::Opcode::A64SetW:
+    case IR::Opcode::A64SetX:
+    case IR::Opcode::A64SetSP:
+    case IR::Opcode::ConditionalSelect32:
+    case IR::Opcode::ConditionalSelect64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+}  // namespace
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -354,8 +378,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
             flags_after = nz->GetOpcode() == IR::Opcode::GetNZCVFromOp && nz == prev_inst && !nz->GetArg(0).IsImmediate() &&
                           nz->GetArg(0).GetInst() == prev_prev_inst;
         }
+        // Guest register reads and writes are moves, which leave the host flags as they are, and a conditional select
+        // uses them while they still hold NZCV (clearing host_flags_hold_nzcv when it cannot): a compare, a register
+        // move and a csel or conditional branch need no reload of the stored NZCV.
+        const bool keeps_host_flags = host_flags_hold_nzcv && KeepsHostFlags(inst->GetOpcode());
         // x86Sim: a side exit right after the SetNZCV of Perf 21 branches on the host flags, as a terminal does
-        host_flags_hold_nzcv = host_flags_hold_nzcv && inst->GetOpcode() == IR::Opcode::A64SideExitIf;
+        host_flags_hold_nzcv = host_flags_hold_nzcv && (inst->GetOpcode() == IR::Opcode::A64SideExitIf || keeps_host_flags);
         // x86Sim Perf 22: SetCheckBit(IsZero(x)) right after the IsZero: its test left ZF = the bit
         const bool zf_after = inst->GetOpcode() == IR::Opcode::A64SetCheckBit && !inst->GetArg(0).IsImmediate() &&
                               inst->GetArg(0).GetInst() == prev_inst &&
@@ -388,7 +416,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
 
         ctx.reg_alloc.EndOfAllocScope();
-        host_flags_hold_nzcv = flags_after;
+        host_flags_hold_nzcv = flags_after || (keeps_host_flags && host_flags_hold_nzcv);
         host_zf_is_check_bit = zf_after;
         prev_prev_inst = prev_inst;
         prev_inst = inst;
