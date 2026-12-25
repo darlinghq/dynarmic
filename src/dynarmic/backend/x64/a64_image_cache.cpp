@@ -32,7 +32,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '1'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '2'};
 
 struct Header {
     char magic[8];
@@ -79,10 +79,11 @@ struct FileFastmem {
 };
 static_assert(sizeof(FileFastmem) == 16);
 
+// The 4-byte displacement of a jump or call to the block for target. stub: where it goes unlinked, from the site.
 struct FileLink {
     u64 target;
     u32 site_off;
-    u8 kind, pad[3];
+    s32 stub;
 };
 static_assert(sizeof(FileLink) == 16);
 
@@ -123,6 +124,13 @@ void MixInto(u64& h, u64 v) {
     h ^= h >> 29;
 }
 
+// Sends a link in a copy of the code to its stub.
+template<typename L>
+void UnlinkIn(std::vector<u8>& slab, const L& l) {
+    const s32 to_stub = l.stub - 4;
+    std::memcpy(slab.data() + l.site_off, &to_stub, 4);
+}
+
 template<typename T>
 bool Take(const u8*& p, const u8* end, std::vector<T>& out, u64 n) {
     if (n > static_cast<u64>(end - p) / sizeof(T)) {
@@ -155,10 +163,11 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     add(terminal_handler_pop_rsb_hint);
     add(terminal_handler_fast_dispatch_hint);
     add(terminal_handler_store_pc_dispatch);
-    add(terminal_handler_store_pc_return);
+    add(terminal_handler_call_stack_miss);
+    add(terminal_handler_br_check);
+    add(terminal_handler_call_check);
     add(code.GetReturnFromRunCodeAddress());
     add(code.GetForceReturnFromRunCodeAddress());
-    add(UnlinkedRsbTarget());
     add(code.GetConstantPoolData());
     if (image_slots) {
         add(image_slots);
@@ -278,8 +287,8 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
 }
 
 size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, const std::vector<std::pair<u64, u64>>& ranges) {
-    if (!atomic_patch_sites) {
-        return 0;  // link sites can only be written out unlinked when they are the shared kind
+    if (!code.HostCallStack()) {
+        return 0;  // links can only be written out unlinked when they are the shared kind
     }
     const auto in_ranges = [&ranges](u64 pc) {
         const auto it = std::upper_bound(ranges.begin(), ranges.end(), pc, [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
@@ -429,27 +438,25 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 
         // Link sites: of registered blocks in patch_information, of loaded blocks not registered yet in
         // cached_links.
-        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
-            const u64 sa = reinterpret_cast<u64>(site);
-            const u64 len = kind == PatchInformation::MOV_RCX ? 10 : 8;
-            if (sa < begin_u || sa + len > begin_u + code_size) {
-                return;
+        const auto save_link = [&](u64 target, u64 site, s32 stub) {
+            if (site < begin_u || site + 4 > begin_u + code_size) {
+                return ptrdiff_t{-1};
             }
-            if (const ptrdiff_t c = find(sa - begin_u, len); c >= 0) {
-                links.push_back({static_cast<u32>(c), FileLink{target, static_cast<u32>(sa - begin_u), static_cast<u8>(kind), {}}});
+            const ptrdiff_t c = find(site - begin_u, 4);
+            if (c >= 0) {
+                links.push_back({static_cast<u32>(c), FileLink{target, static_cast<u32>(site - begin_u), stub}});
+            }
+            return c;
+        };
+        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
+            if (kind == PatchInformation::REL32) {
+                save_link(target, reinterpret_cast<u64>(site), stub);
             }
         });
         for (const auto& l : cached_links) {
-            const u64 len = l.kind == PatchInformation::MOV_RCX ? 10 : 8;
-            if (l.site < begin_u || l.site + len > begin_u + code_size) {
-                continue;
-            }
-            const u32 site_off = static_cast<u32>(l.site - begin_u);
-            if (const ptrdiff_t c = find(site_off, len); c >= 0) {
-                // a registered block's sites are in patch_information already (an activated block's too)
-                if (!block_descriptors.count(IR::LocationDescriptor{cands[static_cast<size_t>(c)].desc})) {
-                    links.push_back({static_cast<u32>(c), FileLink{l.target, site_off, l.kind, {}}});
-                }
+            // a registered block's sites are in patch_information already (an activated block's too)
+            if (const ptrdiff_t c = save_link(l.target, l.site, l.stub); c >= 0 && block_descriptors.count(IR::LocationDescriptor{cands[static_cast<size_t>(c)].desc})) {
+                links.pop_back();
             }
         }
 
@@ -465,6 +472,13 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         if (!n_blocks) {
             return 0;
         }
+        // and what the blocks have in the pages for rarely run code
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                const auto [from, to] = ColdCode(begin + l.site_off + l.stub);
+                std::memcpy(slab.data() + (from - begin), from, static_cast<size_t>(to - from));
+            }
+        }
 
         // Relocations of the saved code (by the offset of their immediate).
         tsl::robin_map<u32, size_t> reloc_at;
@@ -478,29 +492,13 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
                 relocs.push_back(FileReloc{r.offset, static_cast<u8>(r.kind), {}});
             }
         }
-        // Every link site goes out unlinked: a jump site with the head that sends it to the dispatcher, an RSB push
-        // (mov rcx, imm64) with the code pointer of an unlinked return.
-        const u64 rsb_unlinked = reinterpret_cast<u64>(UnlinkedRsbTarget());
-        const RelocKind rsb_kind = UnlinkedRsbTarget() == terminal_handler_fast_dispatch_hint ? RelocKind::TermFastDispatch : RelocKind::ReturnFromRun;
+        // Every link goes out unlinked: to its stub, which sends it to the dispatcher.
         std::vector<FileLink> out_links;
         for (const auto& [c, l] : links) {
-            if (!kept(c)) {
-                continue;
+            if (kept(c)) {
+                UnlinkIn(slab, l);
+                out_links.push_back(l);
             }
-            if (l.kind == PatchInformation::MOV_RCX) {
-                std::memcpy(slab.data() + l.site_off + 2, &rsb_unlinked, 8);
-                const u32 imm = l.site_off + 2;
-                if (const auto it = reloc_at.find(imm); it != reloc_at.end()) {
-                    relocs[it->second].kind = static_cast<u8>(rsb_kind);
-                } else {
-                    reloc_at.emplace(imm, relocs.size());
-                    relocs.push_back(FileReloc{imm, static_cast<u8>(rsb_kind), {}});
-                }
-            } else {
-                const u64 head = UnlinkedHead(IR::LocationDescriptor{l.target});
-                std::memcpy(slab.data() + l.site_off, &head, 8);
-            }
-            out_links.push_back(l);
         }
 
         std::vector<FileBlock> blocks;
@@ -545,7 +543,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         hdr.old_bases[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
         hdr.old_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
         hdr.old_bases[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
-        hdr.old_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.data());
+        hdr.old_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
         hdr.old_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
         hdr.old_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
         hdr.old_bases[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
@@ -583,7 +581,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 
 size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id) {
     // One file per emitter: the loaded side tables are a single sorted array each.
-    if (!atomic_patch_sites || size < sizeof(Header) || fastmem_patch_info.loaded_size() || !loaded_markers.empty() ||
+    if (!code.HostCallStack() || size < sizeof(Header) || fastmem_patch_info.loaded_size() || !loaded_markers.empty() ||
         !loaded_restarts.empty()) {
         return 0;
     }
@@ -632,7 +630,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     new_bases[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
     new_bases[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
     new_bases[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
-    new_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.data());
+    new_bases[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
     new_bases[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
     new_bases[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
     new_bases[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
@@ -686,7 +684,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
         }
     }
     for (const auto& l : links) {
-        if (l.kind > PatchInformation::MOV_RCX || !fits(l.site_off, l.kind == PatchInformation::MOV_RCX ? 10 : 8)) {
+        if (!fits(l.site_off, 4) || (l.site_off & 7) > 4 || !fits(static_cast<u64>(s64{l.site_off} + l.stub), 1)) {
             return 0;
         }
     }
@@ -766,7 +764,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     }
     cached_links.reserve(links.size());
     for (const auto& l : links) {
-        cached_links.push_back(CachedLink{l.target, begin_u + l.site_off, l.kind});
+        cached_links.push_back(CachedLink{l.target, begin_u + l.site_off, l.stub});
     }
     const auto by_site = [](const CachedLink& a, const CachedLink& b) { return a.site < b.site; };
     if (!std::is_sorted(cached_links.begin(), cached_links.end(), by_site)) {
@@ -832,21 +830,18 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
     const CodePtr ep = reinterpret_cast<CodePtr>(it->ep);
     const CodePtr save_code_ptr = code.getCurr();
     code.EnableWriting();
-    patching = true;
     // The block's own exits: linked where the target is registered already, recorded for later otherwise.
     auto l = std::lower_bound(cached_links.begin(), cached_links.end(), it->ep, [](const CachedLink& x, u64 site) { return x.site < site; });
     for (; l != cached_links.end() && l->site < it->ep + it->size; ++l) {
         const IR::LocationDescriptor target{l->target};
-        const auto kind = static_cast<PatchInformation::Kind>(l->kind);
         CodePtr site = reinterpret_cast<CodePtr>(l->site);
-        patch_information.Add(target, kind, site);
+        patch_information.Add(target, PatchInformation::REL32, site, l->stub);
         if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
-            PatchSite(kind, site, target, t->second.entrypoint);
+            WriteRel32(site, t->second.entrypoint, l->stub);
         }
     }
     // Then the block itself, which links every exit to it.
     Patch(location, ep);
-    patching = false;
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
     block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
@@ -877,23 +872,19 @@ CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc)
     const CodePtr ep = reinterpret_cast<CodePtr>(ep_u);
     const CodePtr save_code_ptr = code.getCurr();
     code.EnableWriting();
-    patching = true;
     const RegionLink* l = std::lower_bound(r->links, r->links + r->n_links, b->off, [](const RegionLink& x, u32 off) { return x.site_off < off; });
     for (; l != r->links + r->n_links && l->site_off < u64(b->off) + b->size; ++l) {
-        const u64 len = l->kind == PatchInformation::MOV_RCX ? 10 : 8;
-        if (l->kind > PatchInformation::MOV_RCX || l->site_off + len > u64(b->off) + b->size) {
+        if (l->site_off + u64{4} > u64(b->off) + b->size || (l->site_off & 7) > 4 || static_cast<u64>(s64{l->site_off} + l->stub) >= r->size) {
             continue;
         }
         const IR::LocationDescriptor target{l->target};
-        const auto kind = static_cast<PatchInformation::Kind>(l->kind);
         CodePtr site = reinterpret_cast<CodePtr>(r->base + l->site_off);
-        patch_information.Add(target, kind, site);
+        patch_information.Add(target, PatchInformation::REL32, site, l->stub);
         if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
-            PatchSite(kind, site, target, t->second.entrypoint);
+            WriteRel32(site, t->second.entrypoint, l->stub);
         }
     }
     Patch(location, ep);
-    patching = false;
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
     block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes}});
@@ -924,7 +915,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
     b[static_cast<size_t>(RelocKind::ForceReturn)] = reinterpret_cast<u64>(code.GetForceReturnFromRunCodeAddress());
     b[static_cast<size_t>(RelocKind::TermFastDispatch)] = reinterpret_cast<u64>(terminal_handler_fast_dispatch_hint);
     b[static_cast<size_t>(RelocKind::TermPopRSB)] = reinterpret_cast<u64>(terminal_handler_pop_rsb_hint);
-    b[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.data());
+    b[static_cast<size_t>(RelocKind::FastDispatchTable)] = reinterpret_cast<u64>(fast_dispatch_table.near);
     b[static_cast<size_t>(RelocKind::ObjcHitCounter)] = reinterpret_cast<u64>(conf.inline_objc_hit_counter);
     b[static_cast<size_t>(RelocKind::ObjcMissCounter)] = reinterpret_cast<u64>(conf.inline_objc_miss_counter);
     b[static_cast<size_t>(RelocKind::CallbackThis)] = reinterpret_cast<u64>(conf.callbacks);
@@ -942,7 +933,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '2'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '3'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1025,6 +1016,7 @@ bool A64EmitX64::BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off,
     image_region_pool_off = pool_off;
     code.SetImageLimit(image_region_begin + region_size);
     code.SetCodePtr(image_region_begin);
+    code.ResetCold();
     pool.BeginSlice(pool_off, pool_size);
     return true;
 }
@@ -1046,7 +1038,7 @@ void A64EmitX64::EndImageRegion() {
 }
 
 size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id) {
-    if (!atomic_patch_sites || !image_slots) {
+    if (!code.HostCallStack() || !image_slots) {
         return 0;
     }
     RegionHeader hdr{};
@@ -1157,14 +1149,13 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             }
         }
         std::vector<std::pair<u32, RegionLink>> links;
-        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
+        patch_information.ForEach([&](u64 target, PatchInformation::Kind kind, CodePtr site, s32 stub) {
             const u64 sa = reinterpret_cast<u64>(site);
-            const u64 len = kind == PatchInformation::MOV_RCX ? 10 : 8;
-            if (!in_region(sa, len)) {
+            if (kind != PatchInformation::REL32 || !in_region(sa, 4)) {
                 return;
             }
-            if (const ptrdiff_t c = find(sa - lo_u, len); c >= 0) {
-                links.push_back({static_cast<u32>(c), RegionLink{target, static_cast<u32>(sa - lo_u), static_cast<u8>(kind), {}}});
+            if (const ptrdiff_t c = find(sa - lo_u, 4); c >= 0) {
+                links.push_back({static_cast<u32>(c), RegionLink{target, static_cast<u32>(sa - lo_u), stub}});
             }
         });
 
@@ -1185,26 +1176,20 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         if (blocks.empty()) {
             return 0;
         }
-        // Link sites are written unlinked: each one is linked in the process that registers its block.
-        std::vector<RegionLink> out_links;
-        const u64 rsb_unlinked = reinterpret_cast<u64>(UnlinkedRsbTarget());
+        // and what the blocks have in the pages for rarely run code
         for (const auto& [c, l] : links) {
-            if (!kept(c)) {
-                continue;
+            if (kept(c)) {
+                const auto [from, to] = ColdCode(lo + l.site_off + l.stub);
+                std::memcpy(slab.data() + (from - lo), from, static_cast<size_t>(to - from));
             }
-            if (l.kind == PatchInformation::MOV_RCX) {
-                u8* const site = slab.data() + l.site_off;
-                if (site[1] != 0x8D) {
-                    return 0;  // every site in the image area has the rip-relative form
-                }
-                const s64 disp = static_cast<s64>(rsb_unlinked - (lo_u + l.site_off + 7));
-                const s32 d32 = static_cast<s32>(disp);
-                std::memcpy(site + 3, &d32, 4);
-            } else {
-                const u64 head = UnlinkedHead(IR::LocationDescriptor{l.target});
-                std::memcpy(slab.data() + l.site_off, &head, 8);
+        }
+        // Links are written unlinked: each one is linked in the process that registers its block.
+        std::vector<RegionLink> out_links;
+        for (const auto& [c, l] : links) {
+            if (kept(c)) {
+                UnlinkIn(slab, l);
+                out_links.push_back(l);
             }
-            out_links.push_back(l);
         }
         const auto by_pc = [](const RegionBlock& a, const RegionBlock& b) {
             const u64 pa = A64::LocationDescriptor{IR::LocationDescriptor{a.desc}}.PC();
@@ -1280,7 +1265,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
 
 size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id) {
     struct stat st;
-    if (!atomic_patch_sites || !image_slots || offset % kPage != 0 || fstat(fd, &st) != 0 ||
+    if (!code.HostCallStack() || !image_slots || offset % kPage != 0 || fstat(fd, &st) != 0 ||
         static_cast<u64>(st.st_size) < offset || static_cast<u64>(st.st_size) - offset < sizeof(RegionHeader)) {
         return 0;
     }

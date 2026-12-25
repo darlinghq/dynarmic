@@ -33,8 +33,12 @@ class RegAlloc;
 struct HostLocInfo {
 public:
     bool IsLocked() const;
+    bool IsScratch() const { return is_scratch; }
     bool IsEmpty() const;
     bool IsLastUse() const;
+    bool HasLaterUses() const;
+    bool IsReferenced() const { return current_references != 0; }
+    void Overwrite();
 
     void SetLastUse();
 
@@ -108,9 +112,10 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order);
+    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<HostLoc> pinned = {});
 
-    ArgumentInfo GetArgumentInfo(IR::Inst* inst);
+    /// without: an argument that is not defined, as the instruction computes it itself (EmitContext::computed_at_use)
+    ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
     void RegisterPseudoOperation(IR::Inst* inst);
     bool IsValueLive(IR::Inst* inst) const;
 
@@ -127,6 +132,24 @@ public:
     void DefineValue(IR::Inst* inst, Argument& arg);
 
     void Release(const Xbyak::Reg& reg);
+
+    /// x86Sim: a host register that holds a guest register all the time (not in gpr_order). A read of the guest register
+    /// is DefineValue(inst, reg): UseGpr hands out the register itself, everything else copies. Before the guest register
+    /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
+    void FreePinned(const Xbyak::Reg64& reg);
+    void FreeAllPinned();
+    bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
+    /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.
+    std::optional<HostLoc> result_hint;
+    /// x86Sim: a register that holds a constant within 32 bits of value, locked for reading, and the displacement from it to
+    /// value. What was loaded for an instruction that only reads it, or written to a pinned guest register, stays known until
+    /// the register is written again: an adrp's page for the loads from it.
+    std::optional<std::pair<Xbyak::Reg64, s32>> UseNearConstant(u64 value);
+    void SetConstant(const Xbyak::Reg64& reg, u64 value) { constants[static_cast<size_t>(reg.getIdx())] = value; }
+    /// ScratchGpr for the result of a single host instruction, which reads its operands before it writes: the hinted
+    /// register even if it is one of them.
+    Xbyak::Reg64 ResultGpr();
 
     Xbyak::Reg64 ScratchGpr();
     Xbyak::Reg64 ScratchGpr(HostLoc desired_location);
@@ -150,6 +173,10 @@ public:
 
     void EmitVerboseDebuggingOutput();
 
+    /// x86Sim: the host flags hold something live (EmitX64::host_flags_hold_nzcv): immediates are loaded with mov,
+    /// not xor (only flag-transparent instructions are emitted while this is set).
+    bool preserve_flags = false;
+
     /// x86Sim: when set, HostCall marks *host_call_flag so A64 persistable-cache can exclude the block.
     void SetHostCallFlag(bool* flag) { host_call_flag = flag; }
 
@@ -158,9 +185,11 @@ private:
 
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
-    bool* host_call_flag = nullptr;
-    /// HostCall is clearing the caller-saved registers: a value spilled there does not go to another one of them
+    std::vector<HostLoc> pinned;
+    bool IsPinned(HostLoc loc) const;
+    bool TakeResultHint(std::span<const HostLoc> desired_locations);
     bool in_host_call = false;
+    bool* host_call_flag = nullptr;
 
     HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const;
@@ -173,6 +202,12 @@ private:
     void DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst);
 
     HostLoc LoadImmediate(IR::Value imm, HostLoc host_loc);
+    std::array<std::optional<u64>, 16> constants;
+    void ForgetConstant(HostLoc loc) {
+        if (HostLocIsGPR(loc)) {
+            constants[static_cast<size_t>(loc)].reset();
+        }
+    }
     void Move(HostLoc to, HostLoc from);
     void CopyToScratch(size_t bit_width, HostLoc to, HostLoc from);
     void Exchange(HostLoc a, HostLoc b);
