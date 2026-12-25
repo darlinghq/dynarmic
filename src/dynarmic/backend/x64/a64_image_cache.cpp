@@ -290,7 +290,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
                 e.bitsize = static_cast<u16>(std::get<1>(it->second.key));
                 e.vaddr_idx = static_cast<u8>(std::get<2>(it->second.key));
                 e.value_idx = static_cast<u8>(std::get<3>(it->second.key));
-            } else if (info.callback == info.resume_rip && atomic_restart_sites.count(rip)) {
+            } else if (info.callback == info.resume_rip && FindAtomicRestart(rip)) {
                 e.kind = kRestartStub;
             } else {
                 cands[static_cast<size_t>(c)].keep = false;
@@ -300,6 +300,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         };
         fastmem_patch_info.ForEach(save_fm);
         fastmem_patch_info.ForEachStatic(save_fm);
+        fastmem_patch_info.ForEachLoaded(save_fm);
 
         std::vector<std::pair<u32, FileMarker>> marker_sites;
         for (const auto& [rip, marker] : fastmem_recompile_markers) {
@@ -310,6 +311,15 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
                 marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), std::get<1>(marker), std::get<0>(marker).Value()}});
             }
         }
+        for (const auto& m : loaded_markers) {
+            const u64 rip = loaded_sites_base + m.site_off;
+            if (rip < begin_u || rip >= begin_u + code_size || fastmem_recompile_markers.count(rip)) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), m.inst, m.block_desc}});
+            }
+        }
         std::vector<std::pair<u32, FileRestart>> restart_sites;
         for (const auto& [rip, r] : atomic_restart_sites) {
             if (rip < begin_u || rip >= begin_u + code_size) {
@@ -317,6 +327,15 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
             }
             if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
                 restart_sites.push_back({static_cast<u32>(c), FileRestart{static_cast<u32>(rip - begin_u), 0, r.first.Value(), r.second.Value()}});
+            }
+        }
+        for (const auto& r : loaded_restarts) {
+            const u64 rip = loaded_sites_base + r.site_off;
+            if (rip < begin_u || rip >= begin_u + code_size || atomic_restart_sites.count(rip)) {
+                continue;
+            }
+            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
+                restart_sites.push_back({static_cast<u32>(c), FileRestart{static_cast<u32>(rip - begin_u), 0, r.block_desc, r.instruction_desc}});
             }
         }
 
@@ -471,7 +490,9 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 }
 
 size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id) {
-    if (!atomic_patch_sites || size < sizeof(Header)) {
+    // One file per emitter: the loaded side tables are a single sorted array each.
+    if (!atomic_patch_sites || size < sizeof(Header) || fastmem_patch_info.loaded_size() || !loaded_markers.empty() ||
+        !loaded_restarts.empty()) {
         return 0;
     }
     Header hdr;
@@ -543,12 +564,14 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
             return 0;
         }
     }
-    std::vector<void (*)()> fm_fns(fms.size());
+    // Each site's fallback as an index into fm_callbacks (FastmemTable::kLoadedResume for a restart stub)
+    std::vector<u16> fm_cb(fms.size(), FastmemTable::kLoadedResume);
+    std::vector<u64> fm_callbacks;
     // Few distinct fallbacks: each is looked up once. (The ids differ in their high bits: spread them.)
     struct SpreadHash {
         size_t operator()(u64 v) const { return static_cast<size_t>((v * 0x9E3779B97F4A7C15ull) >> 32); }
     };
-    tsl::robin_map<u64, void (*)(), SpreadHash> fallback_of;
+    tsl::robin_map<u64, u16, SpreadHash> fallback_of;
     for (size_t i = 0; i < fms.size(); i++) {
         const auto& e = fms[i];
         if (!fits(e.fault_off, 1) || !fits(e.resume_off, 0) || e.kind > kRestartStub) {
@@ -557,16 +580,17 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
         if (e.kind != kRestartStub) {
             const u64 id = u64{e.kind} | u64{e.ordered != 0} << 8 | u64{e.bitsize} << 16 | u64{static_cast<u8>(e.vaddr_idx)} << 32 | u64{static_cast<u8>(e.value_idx)} << 40;
             if (const auto f = fallback_of.find(id); f != fallback_of.end()) {
-                fm_fns[i] = f->second;
+                fm_cb[i] = f->second;
                 continue;
             }
             const auto& map = e.kind == kFallbackRead ? read_fallbacks : e.kind == kFallbackWrite ? write_fallbacks : exclusive_write_fallbacks;
             const auto it = map.find(std::make_tuple(e.ordered != 0, static_cast<size_t>(e.bitsize), static_cast<int>(e.vaddr_idx), static_cast<int>(e.value_idx)));
-            if (it == map.end()) {
+            if (it == map.end() || fm_callbacks.size() >= FastmemTable::kLoadedResume) {
                 return 0;
             }
-            fm_fns[i] = it->second;
-            fallback_of.emplace(id, it->second);
+            fm_cb[i] = static_cast<u16>(fm_callbacks.size());
+            fm_callbacks.push_back(reinterpret_cast<u64>(it->second));
+            fallback_of.emplace(id, fm_cb[i]);
         }
     }
     for (const auto& l : links) {
@@ -599,20 +623,42 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     code.DisableWriting();
 
     const u64 begin_u = reinterpret_cast<u64>(begin);
-    fastmem_patch_info.reserve(fastmem_patch_info.size() + fms.size());
-    fastmem_recompile_markers.reserve(fastmem_recompile_markers.size() + markers.size());
-    atomic_restart_sites.reserve(atomic_restart_sites.size() + restarts.size());
     reloc_entries.reserve(reloc_entries.size() + relocs.size());
+    // The side tables stay sorted arrays, searched when a site faults: hundreds of thousands of hash map inserts made
+    // up a large part of loading a big file. A site whose resume address is not shortly after it goes to the table's
+    // general part.
+    std::vector<FastmemTable::StaticEntry> fm_loaded;
+    fm_loaded.reserve(fms.size());
     for (size_t i = 0; i < fms.size(); i++) {
         const auto& e = fms[i];
-        const u64 resume = begin_u + e.resume_off;
-        fastmem_patch_info.emplace(begin_u + e.fault_off, FastmemPatchInfo{resume, e.kind == kRestartStub ? resume : reinterpret_cast<u64>(fm_fns[i])});
+        if (e.resume_off >= e.fault_off && e.resume_off - e.fault_off <= 0xFFFFu) {
+            fm_loaded.push_back(FastmemTable::StaticEntry{e.fault_off, static_cast<u16>(e.resume_off - e.fault_off), fm_cb[i]});
+        } else {
+            const u64 resume = begin_u + e.resume_off;
+            fastmem_patch_info.emplace(begin_u + e.fault_off, FastmemPatchInfo{resume, fm_cb[i] == FastmemTable::kLoadedResume ? resume : fm_callbacks[fm_cb[i]]});
+        }
     }
+    const auto by_off = [](const FastmemTable::StaticEntry& a, const FastmemTable::StaticEntry& b) { return a.off < b.off; };
+    if (!std::is_sorted(fm_loaded.begin(), fm_loaded.end(), by_off)) {
+        std::sort(fm_loaded.begin(), fm_loaded.end(), by_off);
+    }
+    fastmem_patch_info.SetLoaded(begin_u, std::move(fm_loaded), std::move(fm_callbacks));
+    loaded_sites_base = begin_u;
+    loaded_markers.reserve(markers.size());
     for (const auto& m : markers) {
-        fastmem_recompile_markers.emplace(begin_u + m.site_off, DoNotFastmemMarker{IR::LocationDescriptor{m.block_desc}, m.inst});
+        loaded_markers.push_back(LoadedMarker{m.site_off, m.inst, m.block_desc});
     }
+    const auto marker_order = [](const LoadedMarker& a, const LoadedMarker& b) { return a.site_off < b.site_off; };
+    if (!std::is_sorted(loaded_markers.begin(), loaded_markers.end(), marker_order)) {
+        std::sort(loaded_markers.begin(), loaded_markers.end(), marker_order);
+    }
+    loaded_restarts.reserve(restarts.size());
     for (const auto& r : restarts) {
-        atomic_restart_sites.emplace(begin_u + r.site_off, std::make_pair(IR::LocationDescriptor{r.block_desc}, IR::LocationDescriptor{r.instruction_desc}));
+        loaded_restarts.push_back(LoadedRestart{r.site_off, 0, r.block_desc, r.instruction_desc});
+    }
+    const auto restart_order = [](const LoadedRestart& a, const LoadedRestart& b) { return a.site_off < b.site_off; };
+    if (!std::is_sorted(loaded_restarts.begin(), loaded_restarts.end(), restart_order)) {
+        std::sort(loaded_restarts.begin(), loaded_restarts.end(), restart_order);
     }
     for (const auto& r : relocs) {
         reloc_entries.push_back(RelocEntry{r.off, static_cast<RelocKind>(r.kind)});

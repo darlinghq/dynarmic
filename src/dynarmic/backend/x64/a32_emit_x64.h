@@ -105,6 +105,12 @@ protected:
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
+    std::optional<DoNotFastmemMarker> FindRecompileMarker(u64 rip) const {
+        if (const auto it = fastmem_recompile_markers.find(rip); it != fastmem_recompile_markers.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    }
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);

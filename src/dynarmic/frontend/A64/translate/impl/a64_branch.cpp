@@ -7,10 +7,13 @@
 
 namespace Dynarmic::A64 {
 
-// x86Sim: whether this conditional branch may be a side exit (TranslationOptions::max_side_exits): not when single
-// stepping, within the budget, not running into the stop PC, and not a block grown past 256 instructions.
-bool TranslatorVisitor::CanSideExit() {
+// x86Sim: whether this conditional branch to target may be a side exit (TranslationOptions::max_side_exits): not when
+// single stepping, within the budget, not running into the stop PC, and not a block grown past 256 instructions. With
+// side_exits_forward_only, not a branch back to this block's start or before it either.
+bool TranslatorVisitor::CanSideExit(u64 target) {
     if (options.max_side_exits == 0 || side_exits >= options.max_side_exits || ir.current_location->SingleStepping())
+        return false;
+    if (options.side_exits_forward_only && target <= A64::LocationDescriptor{ir.block.Location()}.PC())
         return false;
     if (ir.block.CycleCount() >= 256)
         return false;
@@ -25,7 +28,7 @@ bool TranslatorVisitor::B_cond(Imm<19> imm19, Cond cond) {
     const s64 offset = concatenate(imm19, Imm<2>{0}).SignExtend<s64>();
     const u64 target = ir.PC() + offset;
 
-    if (cond != Cond::AL && cond != Cond::NV && CanSideExit()) {
+    if (cond != Cond::AL && cond != Cond::NV && CanSideExit(target)) {
         ir.SideExitIf(cond, ir.current_location->SetPC(target));
         return true;
     }
@@ -115,7 +118,7 @@ bool TranslatorVisitor::CBZ(bool sf, Imm<19> imm19, Reg Rt) {
 
     const IR::U32U64 operand1 = X(datasize, Rt);
 
-    if (CanSideExit()) {
+    if (CanSideExit(ir.PC() + offset)) {
         ir.SideExitIfBit(ir.IsZero(operand1), true, ir.current_location->SetPC(ir.PC() + offset));
         return true;
     }
@@ -134,7 +137,7 @@ bool TranslatorVisitor::CBNZ(bool sf, Imm<19> imm19, Reg Rt) {
 
     const IR::U32U64 operand1 = X(datasize, Rt);
 
-    if (CanSideExit()) {
+    if (CanSideExit(ir.PC() + offset)) {
         ir.SideExitIfBit(ir.IsZero(operand1), false, ir.current_location->SetPC(ir.PC() + offset));
         return true;
     }
@@ -154,7 +157,7 @@ bool TranslatorVisitor::TBZ(Imm<1> b5, Imm<5> b40, Imm<14> imm14, Reg Rt) {
 
     const auto operand = X(datasize, Rt);
 
-    if (CanSideExit()) {
+    if (CanSideExit(ir.PC() + offset)) {
         ir.SideExitIfBit(ir.TestBit(operand, ir.Imm8(bit_pos)), false, ir.current_location->SetPC(ir.PC() + offset));
         return true;
     }
@@ -174,7 +177,7 @@ bool TranslatorVisitor::TBNZ(Imm<1> b5, Imm<5> b40, Imm<14> imm14, Reg Rt) {
 
     const auto operand = X(datasize, Rt);
 
-    if (CanSideExit()) {
+    if (CanSideExit(ir.PC() + offset)) {
         ir.SideExitIfBit(ir.TestBit(operand, ir.Imm8(bit_pos)), true, ir.current_location->SetPC(ir.PC() + offset));
         return true;
     }
