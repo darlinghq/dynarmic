@@ -354,6 +354,7 @@ protected:
         u32 size;
         u32 guest_bytes;
         State state;
+        u32 guest_before;  // superblocks: [pc - guest_before, pc + guest_bytes) holds every guest range they translate
     };
     static u64 CachedPC(const CachedBlock& b) { return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC(); }
     struct CachedLink {
@@ -364,6 +365,7 @@ protected:
     std::vector<CachedBlock> cached_blocks;
     std::vector<CachedLink> cached_links;
     u32 cached_max_guest_bytes = 0;
+    u32 cached_max_guest_before = 0;
     size_t cached_armed = 0;
     u64 image_cache_growth = 0;
     void ClearImageCache();

@@ -468,18 +468,37 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
 
-    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
-    block_ranges.AddRange(range, descriptor);
+    if (block.GuestRanges().empty()) {
+        const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
+        block_ranges.AddRange(range, descriptor);
+    } else {
+        // Superblocks: a change to any of the guest code ranges the block translates invalidates it
+        for (const auto& [begin, end] : block.GuestRanges()) {
+            if (end > begin) {
+                block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(begin, end - 1), descriptor);
+            }
+        }
+    }
 
     auto bd = RegisterBlock(descriptor, entrypoint, size);
-    // Track persistable blocks (no host calls; PC filter applied at save time).
-    if (!ctx.has_host_call && !ctx.IsSingleStep()) {
-        const u32 guest_bytes = static_cast<u32>(std::max<u64>(end_location.PC() - descriptor.PC(), 4));
+    // Track persistable blocks (no host calls; PC filter applied at save time). A superblock is saved with the span
+    // that holds all its guest ranges (a change anywhere in it drops the loaded block), when that is at most 64 KiB.
+    u64 lo = descriptor.PC(), hi = std::max<u64>(end_location.PC(), lo + 4);
+    if (!block.GuestRanges().empty()) {
+        hi = lo + 4;
+        for (const auto& [begin, end] : block.GuestRanges()) {
+            lo = std::min(lo, begin);
+            hi = std::max(hi, end);
+        }
+    }
+    if (!ctx.has_host_call && !ctx.IsSingleStep() && hi - lo <= 64 * 1024) {
         auto& stored = block_descriptors.find(descriptor).value();
-        stored.persistable = 1;
-        stored.guest_bytes = guest_bytes;
-        bd.persistable = 1;
-        bd.guest_bytes = guest_bytes;
+        stored.persistable = block.GuestRanges().empty() ? 1 : 2;  // 2: for the image cache only
+        stored.guest_bytes = static_cast<u32>(hi - descriptor.PC());
+        stored.guest_before = static_cast<u32>(descriptor.PC() - lo);
+        bd.persistable = stored.persistable;
+        bd.guest_bytes = stored.guest_bytes;
+        bd.guest_before = stored.guest_before;
         image_cache_growth++;
     }
     return bd;
@@ -796,7 +815,8 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         }
     }
     for (const auto& [loc, bd] : all_blocks) {
-        if (!bd.persistable) {
+        // Not superblocks (persistable 2): this format keeps one guest instruction per block for invalidation.
+        if (bd.persistable != 1) {
             continue;
         }
         const PersistEntry e{loc.Value(), bd.entrypoint, bd.size};

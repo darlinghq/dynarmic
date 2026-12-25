@@ -59,6 +59,12 @@ struct TranslationOptions {
     bool side_exits_forward_only = false;
     /// x86Sim: a block never runs into this PC (its own block is special: the inline objc_msgSend probe)
     u64 side_exit_stop_pc = 0;
+    /// Superblocks: an unconditional direct branch (B, and BL after writing LR and pushing the return stack buffer)
+    /// continues the block at its target, up to this many per block (0: they end the block). The block then covers
+    /// several guest code ranges (IR::Block::GuestRanges). Not into code the block covers already, nor past
+    /// max_superblock_instructions.
+    size_t follow_direct_branches = 0;
+    size_t max_superblock_instructions = 128;
 };
 
 /**

@@ -24,6 +24,36 @@ bool TranslatorVisitor::CanSideExit(u64 target) {
     return true;
 }
 
+// Superblocks: whether the block may go on at the target of this unconditional direct branch.
+bool TranslatorVisitor::CanFollow(u64 target) {
+    if (options.follow_direct_branches == 0 || branches_followed >= options.follow_direct_branches ||
+        ir.current_location->SingleStepping() || !options.memory_read_code) {
+        return false;
+    }
+    if (ir.block.CycleCount() + 1 >= options.max_superblock_instructions || (target & 3) != 0) {
+        return false;
+    }
+    if (options.side_exit_stop_pc != 0 && target == options.side_exit_stop_pc) {
+        return false;
+    }
+    // Not into code this block covers already (a loop, or code reached twice): the block would repeat it.
+    const u64 pc = ir.PC();
+    if (target >= range_begin && target <= pc) {
+        return false;
+    }
+    for (const auto& [begin, end] : ir.block.GuestRanges()) {
+        if (target >= begin && target < end) {
+            return false;
+        }
+    }
+    // Only into readable code: a fault there belongs to the branch's target, in a block of its own.
+    if (!options.memory_read_code(target)) {
+        return false;
+    }
+    branches_followed++;
+    return true;
+}
+
 bool TranslatorVisitor::B_cond(Imm<19> imm19, Cond cond) {
     const s64 offset = concatenate(imm19, Imm<2>{0}).SignExtend<s64>();
     const u64 target = ir.PC() + offset;
@@ -43,6 +73,10 @@ bool TranslatorVisitor::B_uncond(Imm<26> imm26) {
     const s64 offset = concatenate(imm26, Imm<2>{0}).SignExtend<s64>();
     const u64 target = ir.PC() + offset;
 
+    if (CanFollow(target)) {
+        branch_to = target;
+        return true;
+    }
     ir.SetTerm(IR::Term::LinkBlock{ir.current_location->SetPC(target)});
     return false;
 }
@@ -54,6 +88,10 @@ bool TranslatorVisitor::BL(Imm<26> imm26) {
     ir.PushRSB(ir.current_location->AdvancePC(4));
 
     const u64 target = ir.PC() + offset;
+    if (CanFollow(target)) {
+        branch_to = target;
+        return true;
+    }
     ir.SetTerm(IR::Term::LinkBlock{ir.current_location->SetPC(target)});
     return false;
 }

@@ -18,6 +18,7 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
 
     IR::Block block{descriptor};
     TranslatorVisitor visitor{block, descriptor, std::move(options)};
+    visitor.range_begin = descriptor.PC();
 
     bool should_continue = true;
     do {
@@ -33,7 +34,16 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
             should_continue = visitor.RaiseException(Exception::NoExecuteFault);
         }
 
-        visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+        if (visitor.branch_to) {
+            // Superblocks: the block goes on at the branch target, in a new guest code range
+            const u64 end = visitor.ir.current_location->PC() + 4;
+            block.GuestRanges().emplace_back(visitor.range_begin, end);
+            visitor.range_begin = *visitor.branch_to;
+            visitor.ir.current_location = visitor.ir.current_location->SetPC(*visitor.branch_to);
+            visitor.branch_to.reset();
+        } else {
+            visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
+        }
         block.CycleCount()++;
     } while (should_continue && !single_step);
 
@@ -44,6 +54,9 @@ IR::Block Translate(LocationDescriptor descriptor, MemoryReadCodeFuncType memory
     ASSERT_MSG(block.HasTerminal(), "Terminal has not been set");
 
     block.SetEndLocation(*visitor.ir.current_location);
+    if (!block.GuestRanges().empty()) {
+        block.GuestRanges().emplace_back(visitor.range_begin, visitor.ir.current_location->PC());
+    }
 
     return block;
 }

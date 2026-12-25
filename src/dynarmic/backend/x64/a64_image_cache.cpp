@@ -26,7 +26,8 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '1'};
+// 02: a block's guest code may start below its PC (FileBlock::guest_before, superblocks)
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '2'};
 
 struct Header {
     char magic[8];
@@ -43,9 +44,11 @@ struct Header {
     u64 header_hash;   // of the header up to this field
 };
 
+// A block translates guest code in [pc - guest_before, pc + guest_bytes); a change anywhere in it drops the block. For
+// a superblock, which translates several ranges, that is the span that holds them all.
 struct FileBlock {
     u64 desc;
-    u32 off, size, guest_bytes, pad;
+    u32 off, size, guest_bytes, guest_before;
 };
 static_assert(sizeof(FileBlock) == 24);
 u64 FilePC(const FileBlock& b) {
@@ -162,6 +165,7 @@ void A64EmitX64::ClearImageCache() {
     cached_links.clear();
     cached_links.shrink_to_fit();
     cached_max_guest_bytes = 0;
+    cached_max_guest_before = 0;
     cached_armed = 0;
     image_cache_growth = 0;
 }
@@ -174,11 +178,13 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only) {
     if (cached_blocks.empty() || lo >= hi) {
         return;
     }
-    // A block [pc, pc + guest_bytes) overlaps [lo, hi) when pc < hi and pc + guest_bytes > lo.
+    // A block [pc - guest_before, pc + guest_bytes) overlaps [lo, hi) when pc - guest_before < hi and
+    // pc + guest_bytes > lo.
     const u64 from = lo > cached_max_guest_bytes ? lo - cached_max_guest_bytes : 0;
+    const u64 to = hi + cached_max_guest_before < hi ? ~u64{0} : hi + cached_max_guest_before;
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), from, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
-    for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (CachedPC(*it) + it->guest_bytes <= lo) {
+    for (; it != cached_blocks.end() && CachedPC(*it) < to; ++it) {
+        if (CachedPC(*it) + it->guest_bytes <= lo || CachedPC(*it) - it->guest_before >= hi) {
             continue;
         }
         if (it->state == CachedBlock::Armed) {
@@ -201,7 +207,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 
     struct Candidate {
         u64 desc;
-        u32 off, size, guest_bytes;
+        u32 off, size, guest_bytes, guest_before;
         bool keep;
     };
     std::vector<Candidate> cands;
@@ -229,15 +235,16 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         for (const auto& [loc, bd] : block_descriptors) {
             const u64 ep = reinterpret_cast<u64>(bd.entrypoint);
             const u64 pc = A64::LocationDescriptor{loc}.PC();
-            if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc)) {
+            if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc) ||
+                !in_ranges(pc - bd.guest_before) || !in_ranges(pc + std::max<u32>(bd.guest_bytes, 4) - 1)) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.guest_before, true});
         }
         for (const auto& b : cached_blocks) {
             if ((b.state == CachedBlock::Pending || b.state == CachedBlock::Armed) && in_ranges(CachedPC(b)) &&
                 !block_descriptors.count(IR::LocationDescriptor{b.desc})) {
-                cands.push_back({b.desc, b.off, b.size, b.guest_bytes, true});
+                cands.push_back({b.desc, b.off, b.size, b.guest_bytes, b.guest_before, true});
             }
         }
         if (cands.empty()) {
@@ -414,7 +421,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         std::vector<FileBlock> blocks;
         for (const auto& c : cands) {
             if (c.keep) {
-                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, c.guest_before});
             }
         }
         // In the order the loader keeps them, so that it need not sort them.
@@ -552,12 +559,13 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
 
     // Check every record before anything is changed.
     const auto fits = [&hdr](u64 off, u64 len) { return off <= hdr.code_size && len <= hdr.code_size - off; };
-    u32 max_guest = 0;
+    u32 max_guest = 0, max_before = 0;
     for (const auto& b : blocks) {
-        if (!fits(b.off, b.size) || b.size == 0 || b.guest_bytes == 0) {
+        if (!fits(b.off, b.size) || b.size == 0 || b.guest_bytes == 0 || b.guest_before > FilePC(b)) {
             return 0;
         }
         max_guest = std::max(max_guest, b.guest_bytes);
+        max_before = std::max(max_before, b.guest_before);
     }
     for (const auto& r : relocs) {
         if (!fits(r.off, 8) || r.kind >= static_cast<u8>(RelocKind::Count)) {
@@ -666,7 +674,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
 
     cached_blocks.reserve(blocks.size());
     for (const auto& b : blocks) {
-        cached_blocks.push_back(CachedBlock{b.desc, b.off, b.size, b.guest_bytes, CachedBlock::Pending});
+        cached_blocks.push_back(CachedBlock{b.desc, b.off, b.size, b.guest_bytes, CachedBlock::Pending, b.guest_before});
     }
     const auto by_pc = [](const CachedBlock& a, const CachedBlock& b) { return CachedPC(a) < CachedPC(b); };
     if (!std::is_sorted(cached_blocks.begin(), cached_blocks.end(), by_pc)) {
@@ -681,6 +689,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
         std::sort(cached_links.begin(), cached_links.end(), by_site);
     }
     cached_max_guest_bytes = max_guest;
+    cached_max_guest_before = max_before;
     image_cache_growth = 0;
     return cached_blocks.size();
 }
@@ -695,7 +704,7 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
     size_t armed = 0;
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), lo, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
     for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi) {
+        if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi && CachedPC(*it) - it->guest_before >= lo) {
             it->state = CachedBlock::Armed;
             armed++;
         }
@@ -740,9 +749,10 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
     patching = false;
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
+    // persistable 2: saved again by SaveImageCache only (it may be a superblock)
+    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 2, it->guest_bytes, it->guest_before}});
     lf_map.Set(location.Value(), ep);
-    block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(pc, pc + it->guest_bytes - 1), A64::LocationDescriptor{location});
+    block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(pc - it->guest_before, pc + it->guest_bytes - 1), A64::LocationDescriptor{location});
     return ep;
 }
 

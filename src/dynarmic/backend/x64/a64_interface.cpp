@@ -874,6 +874,7 @@ private:
             topts.max_side_exits = conf.enable_cycle_counting ? 0 : conf.max_side_exits;
             topts.side_exits_forward_only = conf.side_exits_forward_only;
             topts.side_exit_stop_pc = conf.inline_objc_msgsend;
+            topts.follow_direct_branches = conf.follow_direct_branches;
             IR::Block ir_block = A64::Translate(A64::LocationDescriptor{current_location}, get_code, topts);
             Optimization::PolyfillPass(ir_block, polyfill_options);
             Optimization::A64CallbackConfigPass(ir_block, conf);

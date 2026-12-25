@@ -26,6 +26,12 @@ struct TranslatorVisitor final {
     // x86Sim: side exits taken so far in this block (TranslationOptions::max_side_exits)
     size_t side_exits = 0;
     bool CanSideExit(u64 target);
+    // Superblocks (TranslationOptions::follow_direct_branches): where the next instruction is, when the one just
+    // translated was a direct branch the block follows; the ranges covered so far.
+    std::optional<u64> branch_to;
+    size_t branches_followed = 0;
+    u64 range_begin = 0;
+    bool CanFollow(u64 target);
 
     bool InterpretThisInstruction();
     bool UnpredictableInstruction();

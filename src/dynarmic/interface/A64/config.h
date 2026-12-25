@@ -372,6 +372,11 @@ struct UserConfig {
     /// stays exact wherever the block is left, and the hot path keeps one store per register.
     bool deferred_register_stores = false;
 
+    /// Superblocks: an unconditional direct branch (B, BL) continues the block at its target, up to this many per
+    /// block (0: they end the block). A block then translates several guest code ranges, and a change to any of them
+    /// invalidates it.
+    std::size_t follow_direct_branches = 0;
+
     /// x86Sim: tiered translation: a block runs in the interpreter (backend/x64/a64_interp.h) its first this many
     /// times and is translated after that (0: always translated)
     std::size_t interpret_threshold = 0;

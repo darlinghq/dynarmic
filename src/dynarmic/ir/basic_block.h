@@ -7,6 +7,8 @@
 
 #include <initializer_list>
 #include <memory>
+#include <utility>
+#include <vector>
 #include <optional>
 #include <string>
 
@@ -134,6 +136,11 @@ public:
     /// Determines whether or not this basic block has a terminal instruction.
     bool HasTerminal() const;
 
+    /// Superblocks: the guest code ranges [begin, end) this block translates, in order, when it follows direct
+    /// branches (A64::TranslationOptions::follow_direct_branches). Empty: the one range [Location, EndLocation).
+    std::vector<std::pair<u64, u64>>& GuestRanges() { return guest_ranges; }
+    const std::vector<std::pair<u64, u64>>& GuestRanges() const { return guest_ranges; }
+
     /// Gets a mutable reference to the cycle count for this basic block.
     size_t& CycleCount();
     /// Gets an immutable reference to the cycle count for this basic block.
@@ -160,6 +167,8 @@ private:
 
     /// Number of cycles this block takes to execute.
     size_t cycle_count = 0;
+    /// See GuestRanges()
+    std::vector<std::pair<u64, u64>> guest_ranges;
 };
 
 /// Returns a string representation of the contents of block. Intended for debugging.
