@@ -24,6 +24,7 @@
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
+#include "dynarmic/backend/x64/recompile_marker_table.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -393,15 +394,19 @@ protected:
     std::vector<FastmemTable::StaticEntry> static_fm_own;  // static fastmem sites when the index file is not mapped
     void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete);
     bool MapStaticIndex(const std::string& idx_path, u8* begin);
-    tsl::robin_map<u64, DoNotFastmemMarker> fastmem_recompile_markers;
+    // The guest access of each fastmem site: of the blocks translated here, and of those loaded from an image cache. A
+    // loaded region has its own table (LoadedRegion::markers).
+    RecompileMarkerTable fastmem_recompile_markers, loaded_markers;
+    void AddRecompileMarker(u64 site, const DoNotFastmemMarker& marker) {
+        fastmem_recompile_markers.Add(site, {std::get<0>(marker).Value(), std::get<1>(marker)});
+    }
     std::set<DoNotFastmemMarker> do_not_fastmem;
     // Inline atomics that restart on a host fault (UserConfig::recompile_on_atomic_fastmem_failure): faulting host
     // instruction -> (block, guest instruction), and the guest instructions that call the callback from then on.
     tsl::robin_map<u64, std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> atomic_restart_sites;
     std::set<u64> do_not_inline_atomic;
-    // The markers and restart sites of the blocks loaded from an image cache, sorted by host offset from
-    // loaded_sites_base: searched on a fault (FindRecompileMarker, FindAtomicRestart) instead of being inserted into the
-    // maps above one by one when the file is loaded.
+    // The restart sites of the blocks loaded from an image cache, sorted by host offset from loaded_sites_base: searched on
+    // a fault (FindAtomicRestart) instead of being inserted into the map above one by one when the file is loaded.
     struct LoadedMarker {
         u32 site_off, inst;
         u64 block_desc;
@@ -411,7 +416,6 @@ protected:
         u64 block_desc, instruction_desc;
     };
     u64 loaded_sites_base = 0;
-    std::vector<LoadedMarker> loaded_markers;
     std::vector<LoadedRestart> loaded_restarts;
     // A loaded image region: its code is mapped from the file (pages are read when they run, and shared with other
     // processes until one is written), its tables are read from the file where they are mapped, sorted, when they
