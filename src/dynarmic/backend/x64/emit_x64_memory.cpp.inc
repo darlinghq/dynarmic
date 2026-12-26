@@ -146,7 +146,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const s32 disp = near ? near->second : ctx.FoldedDisp(inst->GetArg(1));
     const Xbyak::Reg64 vaddr = sum ? sum->base : near ? near->first : ctx.reg_alloc.UseGpr(args[1]);
     ctx.reg_alloc.result_hint = result_hint;
-    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
+    // A scalar that goes to a vector register is loaded there. The fallback still returns it in a general register.
+    const bool scalar_to_xmm = (bitsize == 32 || bitsize == 64) && fastmem_marker && !ordered && NextReaderUsesXmm(ctx.block, inst);
+    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : scalar_to_xmm ? ctx.reg_alloc.ScratchGpr().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
+    const Xbyak::Xmm scalar_result = scalar_to_xmm ? ctx.reg_alloc.ScratchXmm() : Xbyak::Xmm{};
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 
@@ -159,9 +162,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
         ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
-        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, sum ? sum->address : src_ptr + disp, ordered);
+        const Xbyak::RegExp address = sum ? sum->address : src_ptr + disp;
+        const auto location = scalar_to_xmm ? EmitReadScalarMov<bitsize>(code, scalar_result, address) : EmitReadMemoryMov<bitsize>(code, value_idx, address, ordered);
 
-        if (!require_abort_handling && !conf.check_halt_on_memory_access) {
+        if (!require_abort_handling && !conf.check_halt_on_memory_access && !scalar_to_xmm) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
             code.L(*end);
             end_bound = true;
@@ -186,6 +190,9 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                 AddRecompileMarker(loc, *fastmem_marker);
             }
 
+            if (scalar_to_xmm) {
+                code.movq(scalar_result, Xbyak::Reg64{value_idx});  // the fallback zero-extends
+            }
             EmitCheckMemoryAbort(ctx, inst, end.get());
             code.jmp(*end, code.T_NEAR);
         });
@@ -208,6 +215,9 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
     if constexpr (bitsize == 128) {
         ctx.reg_alloc.DefineValue(inst, Xbyak::Xmm{value_idx});
+    } else if (scalar_to_xmm) {
+        ctx.reg_alloc.DefineValue(inst, scalar_result);
+        inst->SetUpperZero();
     } else {
         ctx.reg_alloc.DefineValue(inst, Xbyak::Reg64{value_idx});
     }

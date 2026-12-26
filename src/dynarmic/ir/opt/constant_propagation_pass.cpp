@@ -376,6 +376,36 @@ void FoldZeroExtendXToLong(IR::Inst& inst) {
     const u64 value = inst.GetArg(0).GetImmediateAsU64();
     inst.ReplaceUsesWith(IR::Value{value});
 }
+
+// Folds the lowest element of a vector that a scalar was zero-extended to:
+//
+// 1. VectorGetElement64(ZeroExtendLongToQuad(x), 0) -> x
+// 2. VectorGetElement32(ZeroExtendLongToQuad(ZeroExtendWordToLong(x)), 0) -> x
+//
+// An A64 scalar floating-point instruction writes the whole vector register, and the next one reads its lowest element.
+void FoldVectorGetElement(IR::Inst& inst, Op op) {
+    if (inst.GetArg(1).GetU8() != 0 || inst.GetArg(0).IsImmediate()) {
+        return;
+    }
+    const IR::Inst* const quad = inst.GetArg(0).GetInstRecursive();
+    if (quad->GetOpcode() != Op::ZeroExtendLongToQuad) {
+        return;
+    }
+    const IR::Value lower = quad->GetArg(0);
+    if (op == Op::VectorGetElement64) {
+        inst.ReplaceUsesWith(lower);
+        return;
+    }
+    if (lower.IsImmediate()) {
+        inst.ReplaceUsesWith(IR::Value{static_cast<u32>(lower.GetU64())});
+        return;
+    }
+    const IR::Inst* const word = lower.GetInstRecursive();
+    if (word->GetOpcode() == Op::ZeroExtendWordToLong) {
+        inst.ReplaceUsesWith(word->GetArg(0));
+    }
+}
+
 }  // Anonymous namespace
 
 void ConstantPropagation(IR::Block& block) {
@@ -551,6 +581,10 @@ void ConstantPropagation(IR::Block& block) {
         case Op::ByteReverseHalf:
         case Op::ByteReverseDual:
             FoldByteReverse(inst, opcode);
+            break;
+        case Op::VectorGetElement32:
+        case Op::VectorGetElement64:
+            FoldVectorGetElement(inst, opcode);
             break;
         default:
             break;

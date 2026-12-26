@@ -62,6 +62,10 @@ using HalfVectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof
 enum class HostFlags : u8 { Arm, Sub, FpAB, FpBA };
 constexpr int kFpEqual = 16, kFpNotEqual = 17;  // see EmitX64::HostCC
 
+// Whether the first instruction that reads this scalar wants it in an XMM register: a scalar floating-point operation, or
+// a zero-extension to a vector register.
+bool NextReaderUsesXmm(const IR::Block& block, IR::Inst* inst);
+
 struct EmitContext {
     EmitContext(RegAlloc& reg_alloc, IR::Block& block);
     virtual ~EmitContext();
@@ -171,6 +175,20 @@ struct EmitContext {
             const IR::Value shift = v.GetInst()->GetArg(1);
             return shift.IsImmediate() && shift.GetU8() != 0 && shift.GetU8() < 32;
         }
+        default:
+            return false;
+        }
+    }
+    // Whether the bits above this scalar are zero in the XMM register that it is in or that it is moved to.
+    bool IsUpperZero(const IR::Value& v) const {
+        if (v.IsImmediate() || v.GetInst()->IsUpperZero()) {
+            return true;
+        }
+        switch (v.GetType()) {
+        case IR::Type::U32:
+            return IsZeroExtended32(v);  // else it may share a register with a 64-bit value
+        case IR::Type::U64:
+            return !reg_alloc.IsInXmm(v.GetInst());
         default:
             return false;
         }

@@ -305,6 +305,10 @@ bool RegAlloc::IsValueLive(IR::Inst* inst) const {
     return !!ValueLocation(inst);
 }
 
+bool RegAlloc::IsInXmm(const IR::Inst* inst) const {
+    return HostLocIsXMM(*ValueLocation(inst));
+}
+
 Xbyak::Reg64 RegAlloc::UseGpr(Argument& arg) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
