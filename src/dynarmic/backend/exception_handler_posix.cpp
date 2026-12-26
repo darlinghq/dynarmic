@@ -17,10 +17,12 @@
 
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <mcl/assert.hpp>
@@ -317,36 +319,34 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
 }  // anonymous namespace
 
 struct ExceptionHandler::Impl final {
-    Impl(u64 code_begin_, u64 code_end_, u64 extra_begin_ = 0, u64 extra_end_ = 0)
-            : code_begin(code_begin_)
-            , code_end(code_end_)
-            , extra_begin(extra_begin_)
-            , extra_end(extra_end_) {
+    // Pairs of addresses, [begin, end): the parts of the code cache. Empty ones are left out.
+    explicit Impl(std::initializer_list<std::pair<u64, u64>> code_ranges) {
+        for (const auto& range : code_ranges) {
+            if (range.second > range.first) {
+                ranges.push_back(range);
+            }
+        }
         RegisterHandler();
     }
 
     void SetCallback(std::function<FakeCall(u64)> cb) {
-        CodeBlockInfo cbi;
-        cbi.code_begin = code_begin;
-        cbi.code_end = code_end;
-        cbi.cb = cb;
-        sig_handler->AddCodeBlock(cbi);
-        if (extra_end > extra_begin) {  // x86Sim: the code cache's overflow region (BlockOfCode::SwitchToOverflow)
-            cbi.code_begin = extra_begin;
-            cbi.code_end = extra_end;
+        for (const auto& [begin, end] : ranges) {
+            CodeBlockInfo cbi;
+            cbi.code_begin = begin;
+            cbi.code_end = end;
+            cbi.cb = cb;
             sig_handler->AddCodeBlock(cbi);
         }
     }
 
     ~Impl() {
-        sig_handler->RemoveCodeBlock(code_begin);
-        if (extra_end > extra_begin) {
-            sig_handler->RemoveCodeBlock(extra_begin);
+        for (const auto& range : ranges) {
+            sig_handler->RemoveCodeBlock(range.first);
         }
     }
 
 private:
-    u64 code_begin, code_end, extra_begin, extra_end;
+    std::vector<std::pair<u64, u64>> ranges;
 };
 
 ExceptionHandler::ExceptionHandler() = default;
@@ -354,22 +354,26 @@ ExceptionHandler::~ExceptionHandler() = default;
 
 #if defined(MCL_ARCHITECTURE_X86_64)
 void ExceptionHandler::Register(X64::BlockOfCode& code) {
-    const u64 code_begin = mcl::bit_cast<u64>(code.getCode());
-    const u64 code_end = code_begin + code.GetTotalCodeSize();
-    const u64 extra_begin = mcl::bit_cast<u64>(code.OverflowBase());
-    impl = std::make_unique<Impl>(code_begin, code_end, extra_begin, extra_begin ? extra_begin + code.OverflowSize() : 0);
+    const auto range = [](const void* begin, size_t size) {
+        const u64 b = mcl::bit_cast<u64>(begin);
+        return std::pair<u64, u64>{b, b ? b + size : 0};
+    };
+    // The code cache, its overflow region (BlockOfCode::SwitchToOverflow) and the image area (Jit::LoadImageRegion)
+    impl = std::make_unique<Impl>(std::initializer_list<std::pair<u64, u64>>{range(code.getCode(), code.GetTotalCodeSize()),
+                                                                          range(code.OverflowBase(), code.OverflowSize()),
+                                                                          range(code.ImageAreaBase(), code.ImageAreaSize())});
 }
 #elif defined(MCL_ARCHITECTURE_ARM64)
 void ExceptionHandler::Register(oaknut::CodeBlock& mem, std::size_t size) {
     const u64 code_begin = mcl::bit_cast<u64>(mem.ptr());
     const u64 code_end = code_begin + size;
-    impl = std::make_unique<Impl>(code_begin, code_end);
+    impl = std::make_unique<Impl>(std::initializer_list<std::pair<u64, u64>>{{code_begin, code_end}});
 }
 #elif defined(MCL_ARCHITECTURE_RISCV)
 void ExceptionHandler::Register(RV64::CodeBlock& mem, std::size_t size) {
     const u64 code_begin = mcl::bit_cast<u64>(mem.ptr<u64>());
     const u64 code_end = code_begin + size;
-    impl = std::make_unique<Impl>(code_begin, code_end);
+    impl = std::make_unique<Impl>(std::initializer_list<std::pair<u64, u64>>{{code_begin, code_end}});
 }
 #else
 #    error "Invalid architecture"
