@@ -401,18 +401,15 @@ struct UserConfig {
     /// standard), so a compare before one need not store it. With shared_translations.
     bool flags_undefined_across_calls = true;
 
-    /// Whether a compare may leave out storing NZCV when the guest code after the block (as far as it is looked at) writes the
-    /// flags before it reads them, on every path. Off: NZCV is right at the end of every block; a block only leaves out what
-    /// it overwrites itself. With shared_translations.
+    /// A compare need not store NZCV when all guest code that can follow the block writes the flags before it reads them.
+    /// The rule: only NZCV may be stale in the state seen at a fault, a halt or a signal, and only where the guest can't read
+    /// it before writing it again; all other state, and NZCV anywhere else, is right.
     ///
-    /// Such dead flags are the only guest state that may be stale, and only while they are dead. They can be seen where the
-    /// guest stops before they are written again: in the state at a fault, a halt or a signal (within a block that is so with
-    /// this off too). A program that goes on from there with the state it was given, or after the instruction, does not notice.
     /// Without flags_undefined_across_calls nothing is assumed about how code uses the flags: a return to a caller, an
     /// indirect branch or call, a system call and code that can't be read all count as reading them.
     /// MemoryReadCode is called for the code that is looked at, not with the lock of the shared translations held. A change of
     /// that code (InvalidateCacheRange) drops the block like a change of its own code; saved blocks are only used while the code
-    /// is mapped (ActivateCachedRange).
+    /// is mapped (ActivateCachedRange). Off: a block only leaves out what it overwrites itself. With shared_translations.
     bool flags_look_ahead = true;
     /// For tests: where a compare leaves NZCV out, the flags get a value that an instruction reading them stops at (ud2).
     bool check_unread_flags = false;
