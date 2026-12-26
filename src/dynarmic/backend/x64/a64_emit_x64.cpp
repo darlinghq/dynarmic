@@ -121,12 +121,12 @@ A64EmitX64::FastDispatchStorage::FastDispatchStorage(BlockOfCode& code) : size(g
     }
     ASSERT(p != MAP_FAILED);
     NameVma(p, bytes, "a64:fastdispatch");
-    near = static_cast<NearEntry*>(p);
+    near = reinterpret_cast<NearEntry*>(static_cast<u8*>(p) + kNearMaskBytes);
 }
 
 A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
     if (mapped) {
-        munmap(near, Bytes());
+        munmap(reinterpret_cast<u8*>(near) - kNearMaskBytes, Bytes());
     }
 }
 
@@ -135,6 +135,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     if (conf.shared_translations && GetBlockFillsFastDispatch() && fast_dispatch_table_size > kFirstFastDispatchEntries) {
         fast_dispatch_entries = kFirstFastDispatchEntries;  // else the emitted code fills it by itself
     }
+    SetNearEntries(FastDispatchEntries() < fast_dispatch_table_size ? kFirstNearEntries : kNearEntries);
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenFoldedFixups();
@@ -2382,7 +2383,7 @@ void A64EmitX64::ClearCache() {
     block_ranges.ClearCache();
     ClearFastDispatchTable();
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {  // threads may be in the handler that fills it, as in Unpatch
-        for (size_t i = 0; i < kNearEntries; i++) {
+        for (size_t i = 0; i < near_entries; i++) {
             EmptyNearEntry(i);
         }
     }
@@ -2636,6 +2637,7 @@ void A64EmitX64::GrowFastDispatchTable() {
     code.EnableWriting();
     __atomic_store_n(fast_dispatch_mask_imm, FastDispatchMask(before * 2), __ATOMIC_RELEASE);
     code.DisableWriting();
+    SetNearEntries(std::min(near_entries * 2, kNearEntries));
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -2653,8 +2655,13 @@ void A64EmitX64::ClearFastDispatchTable() {
     madvise(fast_dispatch_table.near + kStored, kNearEntries * sizeof(NearEntry) - kPage, MADV_DONTNEED);
 }
 
+void A64EmitX64::SetNearEntries(size_t entries) {
+    near_entries = entries;
+    __atomic_store_n(fast_dispatch_table.NearMask(), static_cast<u32>((entries - 1) * 4), __ATOMIC_RELEASE);
+}
+
 void A64EmitX64::EmptyNearEntry(size_t index) {
-    static_assert(NearIndex(0) == 0 && NearIndex(4) == 1);
+    static_assert(NearIndex(0, kFirstNearEntries) == 0 && NearIndex(4, kFirstNearEntries) == 1);
     const u64 pc = index == 0 ? 4 : 0;  // one that is not looked up in this place
     FastDispatchStore16(&fast_dispatch_table.near[index], _mm_set_epi64x(static_cast<s64>(++near_empty), static_cast<s64>(pc)));
 }
@@ -2803,7 +2810,7 @@ void A64EmitX64::GenTerminalHandlers() {
             code.mov(rcx, rbx);  // NearIndex
             code.shr(rcx, 21);
             code.xor_(ecx, ebx);
-            code.and_(ecx, static_cast<u32>((kNearEntries - 1) * 4));
+            code.and_(ecx, dword[rdi - 4]);
             code.lea(rdi, ptr[rdi + rcx * 4]);
             code.movdqa(xmm1, xword[rdi]);  // before the large table's entry, see below
             code.movdqa(xmm0, xword[rdx]);
@@ -4288,7 +4295,7 @@ void A64EmitX64::EmitNearDispatchProbe(Xbyak::Label& miss) {
         code.shr(rcx, 21);
     }
     code.xor_(ecx, eax);
-    code.and_(ecx, static_cast<u32>((kNearEntries - 1) * 4));
+    code.and_(ecx, dword[rsi - 4]);
     code.movdqa(xmm0, xword[rsi + rcx * 4]);
     code.movq(rdx, xmm0);
     code.cmp(rdx, rax);
@@ -4420,7 +4427,9 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
             entry = {};
         }
         // after the large table's entry, see there (GenTerminalHandlers); a location with another FPCR is in the large one only
-        EmptyNearEntry(NearIndex(location.Value()));
+        for (size_t entries = std::min(kFirstNearEntries, near_entries); entries <= near_entries; entries *= 2) {
+            EmptyNearEntry(NearIndex(location.Value(), entries));
+        }
         code.EnableWriting();
     }
 }
