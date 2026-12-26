@@ -157,6 +157,7 @@ public:
     /// dispatcher would use) and fill (only with the shared mutex held).
     CodePtr FastDispatchProbe(u64 location_descriptor) const;
     void FastDispatchFill(u64 location_descriptor, CodePtr code_ptr);
+    size_t FastDispatchEntries() const { return fast_dispatch_entries.load(std::memory_order_relaxed); }
     /// Default on (Speed 9); X86SIM_A64_GETBLOCK_FD=0: the old way (the dispatcher's miss path fills).
     static bool GetBlockFillsFastDispatch();
 
@@ -214,7 +215,15 @@ protected:
     // x86Sim: 256K entries (4 MB); 64K thrashed with 175K-750K-block hot sets (SpringBoard startup: ~35% in GetBlock).
     // x86Sim Speed 7: set per process before the emitter exists (SetFastDispatchEntries): 64K for daemons.
     const size_t fast_dispatch_table_size = NextFastDispatchEntries();
-    const u64 fast_dispatch_table_mask = (fast_dispatch_table_size - 1) << 4;
+    // How many of the entries are in use. The hash spreads a few thousand entries over every page of the whole table, so
+    // with shared translations the table starts with this many and doubles when entries begin to replace each other
+    // (FastDispatchFill). The emitted lookup has the number in the mask of one instruction, fast_dispatch_mask_imm.
+    static constexpr size_t kFirstFastDispatchEntries = 0x4000;
+    std::atomic<size_t> fast_dispatch_entries{fast_dispatch_table_size};
+    size_t fast_dispatch_replaced = 0;  // live entries replaced by another block's since the table last grew
+    u32* fast_dispatch_mask_imm = nullptr;
+    static u32 FastDispatchMask(size_t entries) { return static_cast<u32>((entries - 1) * sizeof(FastDispatchEntry)); }
+    void GrowFastDispatchTable();
     static size_t NextFastDispatchEntries();
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
@@ -292,7 +301,6 @@ protected:
     const void* terminal_handler_fast_dispatch_hint = nullptr;
     // x86Sim Load 1: unlinked links go here with the guest PC in rax (EmitRel32Link)
     const void* terminal_handler_store_pc_dispatch = nullptr;
-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     void GenTerminalHandlers();
     void GenImageSlots();
     // where a block whose next PC is stored goes on
