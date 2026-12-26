@@ -404,27 +404,18 @@ struct UserConfig {
     /// callback that stops execution (HaltExecution) still sees the right state once Run() returns.
     bool memory_callbacks_access_registers = true;
 
-    /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
-    /// standard), so a compare before one need not store it. With shared_translations.
-    bool flags_undefined_across_calls = true;
-
-    /// A compare need not store NZCV when all guest code that can follow the block writes the flags before it reads them.
-    /// The rule: only NZCV may be stale in the state seen at a fault, a halt or a signal, and only where the guest can't read
-    /// it before writing it again; all other state, and NZCV anywhere else, is right.
-    ///
-    /// Without flags_undefined_across_calls nothing is assumed about how code uses the flags: a return to a caller, an
-    /// indirect branch or call, a system call and code that can't be read all count as reading them.
-    /// MemoryReadCode is called for the code that is looked at, not with the lock of the shared translations held. A change of
-    /// that code (InvalidateCacheRange) drops the block like a change of its own code; saved blocks are only used while the code
-    /// is mapped (ActivateCachedRange). Off: a block only leaves out what it overwrites itself. With shared_translations.
+    /// A compare need not store NZCV at the end of a block where the next one writes the flags before it reads them. Nothing is
+    /// assumed about how code uses them, and nothing depends on what that code was when the block was translated: the guest's
+    /// NZCV is right wherever it can be seen or read, at a halt too.
+    /// The one exception, as within a block with or without this: a load or store faults between a compare and the instruction
+    /// that overwrites its flags. NZCV may be stale in the state seen there and, as nothing brings the right flags back, at any
+    /// halt from there until the program next writes the flags; flags set from outside (SetPstate) are kept. If the code there
+    /// is replaced, before the thread goes on, by code that reads the flags, it finds the stale ones.
+    /// MemoryReadCode is also called for the code after a block, not with the lock of the shared translations held.
+    /// With shared_translations.
     bool flags_look_ahead = true;
     /// For tests: where a compare leaves NZCV out, the flags get a value that an instruction reading them stops at (ud2).
     bool check_unread_flags = false;
-
-    /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
-    /// caller that reads them: it has none. There a compare before such a ret need not store NZCV either. Other code may have
-    /// them (Dart's identity stub).
-    std::array<std::pair<std::uint64_t, std::uint64_t>, 3> no_flags_returned{};
 
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).

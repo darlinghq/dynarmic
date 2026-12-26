@@ -228,8 +228,8 @@ public:
         u32 size;            // Length in bytes of emitted code
         u32 persistable = 0; // x86Sim: no host calls, may go to the persistent cache (was a separate vector)
         u32 guest_bytes = 0; // bytes of guest code the block translates (persistable blocks)
-        // guest instructions before and after those that the translation depends on (UserConfig::flags_look_ahead)
-        u16 words_before = 0, words_after = 0;
+        // Whether it writes the guest's NZCV before it reads it or can be left, other than by a fault (A64EmitX64::WithoutFlags)
+        u32 writes_flags_first = 0;
     };
 
     explicit EmitX64(BlockOfCode& code);

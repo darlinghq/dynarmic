@@ -1011,8 +1011,7 @@ private:
                     lock.lock();
                 }
                 if (shared->invalidate_gen != gen_at_miss ||
-                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1) ||
-                    std::any_of(flags_ahead.looked_at.begin(), flags_ahead.looked_at.end(), [&](const auto& r) { return shared->InvalidatedSince(invalidations_at_miss, r.first, r.second - 1); })) {
+                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;

@@ -65,6 +65,32 @@ struct A64EmitContext final : public EmitContext {
     bool has_host_call = false;
     /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
     bool checked_memory = false;
+
+    // Guest code for a compare that a block does again when it is left without having stored the flags: from the guest's
+    // registers, which nothing has written since
+    struct Redo {
+        enum class Op : u8 { Sub, Add, And, Fp } op;
+        bool wide;         // 64 bits
+        bool from_result;  // a is not there any more, but the result is (And: the result is enough)
+        int a, b;          // guest registers; < 0: the immediate
+        s32 imm_a, imm_b;
+    };
+    // An exit (a side exit, or the block's terminal: nullptr) where the flags of a compare were left out
+    struct ExitWithoutFlags {
+        const IR::Inst* exit;
+        HostFlags kind;
+        bool in_host;  // the host flags have them still
+        std::optional<Redo> redo;
+    };
+    std::vector<ExitWithoutFlags> exits_without_flags;
+    std::optional<ExitWithoutFlags> ExitOf(const IR::Inst* exit) const {
+        for (const auto& e : exits_without_flags) {
+            if (e.exit == exit) {
+                return e;
+            }
+        }
+        return std::nullopt;
+    }
 };
 
 class A64EmitX64 final : public EmitX64 {
@@ -140,8 +166,7 @@ public:
     // Entries of a region file's block and link tables
     struct RegionBlock {
         u64 desc;
-        u32 off, size, guest_bytes;
-        u16 words_before, words_after;  // see BlockDescriptor
+        u32 off, size, guest_bytes, writes_flags_first;  // see BlockDescriptor
     };
     struct RegionLink {
         u64 target;
@@ -359,6 +384,22 @@ protected:
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
     void FindUnreadFlags(A64EmitContext& ctx, const FlagsAhead& ahead);
 
+    // The flags of a compare may be left out at the end of a block too. The rule: a block may be entered without right flags
+    // only if it writes NZCV before it reads it and before it can be left (BlockDescriptor::writes_flags_first). Such an exit
+    // is a link to WithoutFlags(target), a name that only those blocks answer to. Until one does, and at a halt, the exit goes
+    // through its rarely run code, which stores the flags. So nothing depends on what the guest's code was when the exit was
+    // translated, and a thread that stops, by a halt or because its target is gone, has right flags. What is left: a load or
+    // store faults between a compare and the instruction that overwrites its flags. They are old in the state seen there and at
+    // any halt from there until the program next writes them (SetPstate is kept), and the thread finds old flags if that code
+    // is replaced, before it goes on, by code that reads them.
+    static constexpr u64 kWithoutFlags = u64(1) << 58;  // no bit of A64::LocationDescriptor
+    static IR::LocationDescriptor WithoutFlags(IR::LocationDescriptor location) { return IR::LocationDescriptor{location.Value() | kWithoutFlags}; }
+    CodePtr LinkedTo(IR::LocationDescriptor target) const;
+    std::optional<A64EmitContext::ExitWithoutFlags> exit_without_flags;  // for the exit that is being emitted
+    void EmitStoreFlags(const A64EmitContext::ExitWithoutFlags& e);
+    void EmitRedo(const A64EmitContext::Redo& redo, HostFlags kind);
+    std::array<const void*, 4> terminal_handler_store_flags{};  // by HostFlags
+
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);
@@ -445,8 +486,6 @@ protected:
         size_t n_markers;
         const LoadedRestart* restarts;  // sorted by site
         size_t n_restarts;
-        const u32* far_blocks;  // indexes of the blocks that depend on code beyond kFlagsAheadNear, ascending
-        size_t n_far_blocks;
         std::vector<u8> state;  // CachedBlock::State of each block
         void* tables;           // mapping of the file's tables
         size_t tables_size;
@@ -482,7 +521,7 @@ protected:
         u64 ep;  // host address of the code
         u32 size;
         u32 guest_bytes;
-        u16 words_before, words_after;
+        bool writes_flags_first;
         State state;
     };
     static u64 CachedPC(const CachedBlock& b) { return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC(); }
@@ -493,7 +532,6 @@ protected:
     };
     std::vector<CachedBlock> cached_blocks;
     std::vector<CachedLink> cached_links;
-    std::vector<u32> cached_far_blocks;  // indexes, as in LoadedRegion
     u32 cached_max_guest_bytes = 0;
     size_t cached_armed = 0;
     u64 image_cache_growth = 0;
@@ -547,7 +585,7 @@ protected:
 
     // Terminal instruction emitters
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
-    void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target);
+    void EmitSideExitLink(A64EmitContext& ctx, const IR::Inst* inst, IR::LocationDescriptor target);
     bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::ReturnToDispatch terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;

@@ -348,7 +348,6 @@ TEST_CASE("x86Sim: flags that a function returns after it branched on them, and 
         0xF9000060,  // str x0, [x3]
         0xD65F03C0,  // ret
     };
-    phone.conf.no_flags_returned[0] = {0x20000, 0x30000};  // other code
     phone.Start();
     for (const u32 before : {0u, 0x40000000u, 0x20000000u}) {
         for (u64 x0 = 1; x0 < 4; x0++) {

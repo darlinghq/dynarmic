@@ -406,7 +406,6 @@ int Run(const char* path, int argc, char** argv) {
     conf.check_unread_flags = check_flags;
     conf.code_cache_size = 64 << 20;
     conf.shared_translations = shared;
-    conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts
     const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
     auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);
     A64::Jit& jit = *jit_ptr;
