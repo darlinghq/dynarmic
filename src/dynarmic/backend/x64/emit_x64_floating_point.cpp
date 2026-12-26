@@ -1517,7 +1517,8 @@ void EmitX64::EmitFPHalfToDouble(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[0]);
 
         // Double-conversion here is acceptable as this is expanding precision.
-        code.vcvtph2ps(result, value);
+        code.pmovzxwq(result, value);  // all four are converted, with their exceptions
+        code.vcvtph2ps(result, result);
         code.vcvtps2pd(result, result);
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<64>(code, result);
@@ -1542,7 +1543,8 @@ void EmitX64::EmitFPHalfToSingle(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
         const Xbyak::Xmm value = ctx.reg_alloc.UseXmm(args[0]);
 
-        code.vcvtph2ps(result, value);
+        code.pmovzxwq(result, value);  // all four are converted, with their exceptions
+        code.vcvtph2ps(result, result);
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<32>(code, result);
         }
