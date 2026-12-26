@@ -171,7 +171,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                 mcl::bit_cast<u64>(wrapped_fn),
             });
             if (conf.recompile_on_fastmem_failure) {
-                fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                AddRecompileMarker(loc, *fastmem_marker);
             }
         } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
@@ -183,7 +183,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                 mcl::bit_cast<u64>(wrapped_fn),
             });
             if (conf.recompile_on_fastmem_failure) {
-                fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                AddRecompileMarker(loc, *fastmem_marker);
             }
 
             EmitCheckMemoryAbort(ctx, inst, end.get());
@@ -286,7 +286,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                 mcl::bit_cast<u64>(wrapped_fn),
             });
             if (conf.recompile_on_fastmem_failure) {
-                fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                AddRecompileMarker(loc, *fastmem_marker);
             }
         } else ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
@@ -298,7 +298,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                 mcl::bit_cast<u64>(wrapped_fn),
             });
             if (conf.recompile_on_fastmem_failure) {
-                fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                AddRecompileMarker(loc, *fastmem_marker);
             }
 
             EmitCheckMemoryAbort(ctx, inst, end.get());
@@ -482,7 +482,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
             mcl::bit_cast<u64>(wrapped_fn),
         });
         if (conf.recompile_on_exclusive_fastmem_failure) {
-            fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+            AddRecompileMarker(loc, *fastmem_marker);
         }
 
         code.L(*end);
@@ -620,7 +620,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
                 mcl::bit_cast<u64>(wrapped_fn),
             });
             if (conf.recompile_on_exclusive_fastmem_failure) {
-                fastmem_recompile_markers.emplace(loc, *fastmem_marker);
+                AddRecompileMarker(loc, *fastmem_marker);
             }
 
             code.cmp(al, 0);

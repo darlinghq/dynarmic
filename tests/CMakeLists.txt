@@ -77,6 +77,8 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/drop_live.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/dispatch_table.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/x86sim_codegen.cpp)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" A64/recompile_on_fault.cpp)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" x64/recompile_marker_table.cpp)
     endif()
 
     target_architecture_specific_sources(dynarmic_tests "x86_64"

@@ -105,6 +105,9 @@ protected:
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
+    void AddRecompileMarker(u64 site, const DoNotFastmemMarker& marker) {
+        fastmem_recompile_markers.emplace(site, marker);
+    }
     std::optional<DoNotFastmemMarker> FindRecompileMarker(u64 rip) const {
         if (const auto it = fastmem_recompile_markers.find(rip); it != fastmem_recompile_markers.end()) {
             return it->second;
