@@ -264,7 +264,8 @@ TEST_CASE("Dispatch table: threads replace each other's entries", "[a64][dispatc
     }
     std::thread invalidator{[&] {
         std::mt19937 rng{99};
-        for (int k = 0; !stop; k++) {
+        // Shared code is never freed, so not until the cache is full.
+        for (int k = 0; !stop && A64::Jit::SpaceRemaining(*machine.shared) > 16 * 1024 * 1024; k++) {
             if (k % 2000 == 1999) {
                 machine.cpus[0].jit->ClearCache();
             } else {
