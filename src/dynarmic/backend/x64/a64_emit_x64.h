@@ -21,6 +21,7 @@
 #include <boost/container/flat_map.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
+#include "dynarmic/backend/x64/a64_flags_ahead.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
@@ -75,7 +76,8 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    /// flags_ahead: what LookAheadForFlags found for the block, without the lock
+    BlockDescriptor Emit(IR::Block& block, const FlagsAhead& flags_ahead);
 
     /// x86Sim: emit a hand-written x86 objc_msgSend cache probe for conf.inline_objc_*.
     BlockDescriptor EmitInlineObjCMsgSend(IR::LocationDescriptor descriptor);
@@ -138,7 +140,8 @@ public:
     // Entries of a region file's block and link tables
     struct RegionBlock {
         u64 desc;
-        u32 off, size, guest_bytes, pad;
+        u32 off, size, guest_bytes;
+        u16 words_before, words_after;  // see BlockDescriptor
     };
     struct RegionLink {
         u64 target;
@@ -343,18 +346,8 @@ protected:
     void StoreTerminalPC();
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
-    void FindUnreadFlags(A64EmitContext& ctx);
-    bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched = false);
-    bool FlagsReadAt(u64 pc);
-    // What a ret says about flags that were set before it: nothing by itself. Those of a function that restores a frame are of
-    // no use to its caller, nor, in code that was checked for it, those of one that branched on a condition since and then did
-    // something for the caller (Worked; see FlagsUnreadAt). Called: set before the call of the function; its ret says so
-    // (flags_returned), as the code after the call decides then
-    enum class FlagsPath { Straight, Branched, Worked, Called };
-    bool FlagsUnreadAt(u64 pc, FlagsPath path, int budget = 64, int depth = 6);
-    bool FlagsUnreadInCall(u64 pc, bool& returned, int budget = 64, int depth = 6);
-    bool flags_returned = false;
-    std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
+    void FindUnreadFlags(A64EmitContext& ctx, const FlagsAhead& ahead);
+
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);
@@ -476,6 +469,7 @@ protected:
         u64 ep;  // host address of the code
         u32 size;
         u32 guest_bytes;
+        u16 words_before, words_after;
         State state;
     };
     static u64 CachedPC(const CachedBlock& b) { return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC(); }

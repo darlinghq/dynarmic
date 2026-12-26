@@ -33,7 +33,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '2'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '3'};
 
 struct Header {
     char magic[8];
@@ -52,9 +52,17 @@ struct Header {
 
 struct FileBlock {
     u64 desc;
-    u32 off, size, guest_bytes, pad;
+    u32 off, size, guest_bytes;
+    u16 words_before, words_after;  // see EmitX64::BlockDescriptor
 };
 static_assert(sizeof(FileBlock) == 24);
+// The guest code [first, last) that the translation of the block at pc depends on: its own, and what was looked at for the
+// flags (UserConfig::flags_look_ahead), as one stretch.
+template<typename Block>
+std::pair<u64, u64> DependsOn(const Block& b, u64 pc) {
+    return {pc - std::min<u64>(pc, u64{b.words_before} * 4), pc + b.guest_bytes + u64{b.words_after} * 4};
+}
+
 u64 RegionPC(const A64EmitX64::RegionBlock& b) {
     return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
 }
@@ -182,6 +190,8 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     }
     MixInto(h, code.GetConstantPoolTotalBytes());
     MixInto(h, fast_dispatch_table_size);
+    // not a layout, but what the blocks assume of the code around them
+    MixInto(h, conf.flags_look_ahead ? 1 + conf.flags_undefined_across_calls + 2 * conf.check_unread_flags : 0);
     return h;
 }
 
@@ -251,14 +261,17 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
     if (lo >= hi) {
         return;
     }
+    // A block that depends on [first, last) of the guest's code overlaps [lo, hi) when first < hi and last > lo.
+    const u64 up_to = hi + std::min<u64>(~hi, kFlagsAheadReach);
     for (auto& r : loaded_regions) {
-        if (hi <= r.guest_lo || lo >= r.guest_hi) {
+        if (up_to <= r.guest_lo || lo >= r.guest_hi + kFlagsAheadReach) {
             continue;
         }
-        const u64 from = lo > r.max_guest_bytes ? lo - r.max_guest_bytes : 0;
+        const u64 reach = r.max_guest_bytes + kFlagsAheadReach;
+        const u64 from = lo > reach ? lo - reach : 0;
         const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, from, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
-        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
-            if (RegionPC(*b) + b->guest_bytes <= lo) {
+        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < up_to; ++b) {
+            if (const auto [first, last] = DependsOn(*b, RegionPC(*b)); first >= hi || last <= lo) {
                 continue;
             }
             u8& state = r.state[static_cast<size_t>(b - r.blocks)];
@@ -276,11 +289,11 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
     if (cached_blocks.empty()) {
         return;
     }
-    // A block [pc, pc + guest_bytes) overlaps [lo, hi) when pc < hi and pc + guest_bytes > lo.
-    const u64 from = lo > cached_max_guest_bytes ? lo - cached_max_guest_bytes : 0;
+    const u64 reach = cached_max_guest_bytes + kFlagsAheadReach;
+    const u64 from = lo > reach ? lo - reach : 0;
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), from, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
-    for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (CachedPC(*it) + it->guest_bytes <= lo) {
+    for (; it != cached_blocks.end() && CachedPC(*it) < up_to; ++it) {
+        if (const auto [first, last] = DependsOn(*it, CachedPC(*it)); first >= hi || last <= lo) {
             continue;
         }
         if (it->state == CachedBlock::Armed) {
@@ -320,6 +333,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
     struct Candidate {
         u64 desc;
         u32 off, size, guest_bytes;
+        u16 words_before, words_after;
         bool keep;
     };
     std::vector<Candidate> cands;
@@ -351,13 +365,13 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
             if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc)) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.words_before, bd.words_after, true});
         }
         for (const auto& b : cached_blocks) {
             if ((b.state == CachedBlock::Pending || b.state == CachedBlock::Armed) && in_ranges(CachedPC(b)) && !InImageRegion(b.desc) &&
                 b.ep >= begin_u && b.ep + b.size <= begin_u + code_size &&
                 !block_descriptors.count(IR::LocationDescriptor{b.desc})) {
-                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, true});
+                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, b.words_before, b.words_after, true});
             }
         }
         if (cands.empty()) {
@@ -529,7 +543,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         std::vector<FileBlock> blocks;
         for (const auto& c : cands) {
             if (c.keep) {
-                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, c.words_before, c.words_after});
             }
         }
         // In the order the loader keeps them, so that it need not sort them.
@@ -820,7 +834,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
 
     cached_blocks.reserve(blocks.size());
     for (const auto& b : blocks) {
-        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, CachedBlock::Pending});
+        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, b.words_before, b.words_after, CachedBlock::Pending});
     }
     const auto by_pc = [](const CachedBlock& a, const CachedBlock& b) { return CachedPC(a) < CachedPC(b); };
     if (!std::is_sorted(cached_blocks.begin(), cached_blocks.end(), by_pc)) {
@@ -856,7 +870,8 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
         const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, lo, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
         for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
             u8& state = r.state[static_cast<size_t>(b - r.blocks)];
-            if (state == CachedBlock::Pending && RegionPC(*b) + b->guest_bytes <= hi) {
+            const auto [first, last] = DependsOn(*b, RegionPC(*b));
+            if (state == CachedBlock::Pending && first >= lo && last <= hi) {
                 __atomic_store_n(&state, CachedBlock::Armed, __ATOMIC_RELAXED);
                 armed++;
             }
@@ -864,7 +879,8 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
     }
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), lo, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
     for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi) {
+        const auto [first, last] = DependsOn(*it, CachedPC(*it));
+        if (it->state == CachedBlock::Pending && first >= lo && last <= hi) {
             __atomic_store_n(&it->state, CachedBlock::Armed, __ATOMIC_RELAXED);
             armed++;
         }
@@ -909,7 +925,7 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
     Patch(location, ep);
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes, it->words_before, it->words_after}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -952,7 +968,7 @@ CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc)
     Patch(location, ep);
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes, b->words_before, b->words_after}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -998,7 +1014,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '3'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '4'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1122,6 +1138,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         struct Candidate {
             u64 desc;
             u32 off, size, guest_bytes;
+            u16 words_before, words_after;
             bool keep;
         };
         std::vector<Candidate> cands;
@@ -1130,7 +1147,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             if (!bd.persistable || ep < lo_u || ep + bd.size > lo_u + size) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.words_before, bd.words_after, true});
         }
         if (cands.empty()) {
             return 0;
@@ -1231,7 +1248,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         for (const auto& c : cands) {
             if (c.keep) {
                 std::memcpy(slab.data() + c.off, lo + c.off, c.size);
-                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, c.words_before, c.words_after});
                 const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{c.desc}}.PC();
                 guest_lo = std::min(guest_lo, pc);
                 guest_hi = std::max(guest_hi, pc + c.guest_bytes);

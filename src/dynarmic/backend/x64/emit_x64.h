@@ -210,6 +210,8 @@ public:
         u32 size;            // Length in bytes of emitted code
         u32 persistable = 0; // x86Sim: no host calls, may go to the persistent cache (was a separate vector)
         u32 guest_bytes = 0; // bytes of guest code the block translates (persistable blocks)
+        // guest instructions before and after those that the translation depends on (UserConfig::flags_look_ahead)
+        u16 words_before = 0, words_after = 0;
     };
 
     explicit EmitX64(BlockOfCode& code);
@@ -264,6 +266,12 @@ protected:
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
     std::optional<Xbyak::Reg32> nzcv_pinned;
+    // The guest's NZCV (NZCV::ToX64)
+    void LoadNZCV(const Xbyak::Reg32& to);
+    // UserConfig::check_unread_flags: what a compare whose flags are not stored leaves there instead, and LoadNZCV refuses. The
+    // whole word counts: stored flags can have anything in the bits that are no flags.
+    static constexpr u32 kStaleNZCV = 0x5E1F'0000;
+    bool check_unread_flags = false;
     // x86Sim Perf 21: the host flags still are the guest NZCV just stored (SetNZCV of the flags captured right after
     // the last arithmetic, nothing emitted since): EmitCond branches on them directly
     bool host_flags_hold_nzcv = false;

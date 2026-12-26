@@ -339,6 +339,8 @@ if ("x86_64" IN_LIST ARCHITECTURE)
             backend/x64/a64_interp.h
             backend/x64/a64_emit_x64.h
             backend/x64/a64_emit_x64_memory.cpp
+            backend/x64/a64_flags_ahead.cpp
+            backend/x64/a64_flags_ahead.h
             backend/x64/a64_image_cache.cpp
             backend/x64/a64_interface.cpp
             backend/x64/a64_jitstate.cpp

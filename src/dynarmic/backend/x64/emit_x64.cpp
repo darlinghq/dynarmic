@@ -604,6 +604,21 @@ int EmitX64::HostCC(IR::Cond cond, HostFlags kind) {
     }
 }
 
+void EmitX64::LoadNZCV(const Xbyak::Reg32& to) {
+    if (nzcv_pinned) {
+        code.mov(to, *nzcv_pinned);
+    } else {
+        code.mov(to, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+    }
+    if (check_unread_flags) {
+        Xbyak::Label ok;
+        code.cmp(to, kStaleNZCV);
+        code.jne(ok);
+        code.ud2();
+        code.L(ok);
+    }
+}
+
 int EmitX64::EmitHostCond(IR::Cond cond) {
     if (host_flags_hold_nzcv) {
         if (const int cc = HostCC(cond, host_flags_kind); cc >= 0) {
@@ -616,11 +631,7 @@ int EmitX64::EmitHostCond(IR::Cond cond) {
         }
     }
 
-    if (nzcv_pinned) {
-        code.mov(eax, *nzcv_pinned);
-    } else {
-        code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-    }
+    LoadNZCV(eax);
     code.LoadRequiredFlagsForCondFromRax(cond);  // HI / LS: C inverted, as after a sub
     return HostCC(cond, cond == IR::Cond::HI || cond == IR::Cond::LS ? HostFlags::Sub : HostFlags::Arm);
 }
