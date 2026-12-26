@@ -33,7 +33,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '3'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '4'};
 
 struct Header {
     char magic[8];
@@ -1015,7 +1015,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '4'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '5'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
