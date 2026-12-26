@@ -445,6 +445,8 @@ protected:
         size_t n_markers;
         const LoadedRestart* restarts;  // sorted by site
         size_t n_restarts;
+        const u32* far_blocks;  // indexes of the blocks that depend on code beyond kFlagsAheadNear, ascending
+        size_t n_far_blocks;
         std::vector<u8> state;  // CachedBlock::State of each block
         void* tables;           // mapping of the file's tables
         size_t tables_size;
@@ -491,6 +493,7 @@ protected:
     };
     std::vector<CachedBlock> cached_blocks;
     std::vector<CachedLink> cached_links;
+    std::vector<u32> cached_far_blocks;  // indexes, as in LoadedRegion
     u32 cached_max_guest_bytes = 0;
     size_t cached_armed = 0;
     u64 image_cache_growth = 0;

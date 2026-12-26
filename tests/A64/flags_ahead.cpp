@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
@@ -273,11 +274,12 @@ State Start(Generator& random) {
     return state;
 }
 
-// cmp x2, x3; b target
-std::vector<u32> CompareAndGo(std::vector<u32> target) {
-    std::vector<u32> code{0xEB03005F, 0x14000003, kSvc, kSvc};
-    code.insert(code.end(), target.begin(), target.end());
-    code.push_back(kSvc);  // an svc looks at the instruction after it
+// cmp x2, x3; b target; with the two at these places, counted in instructions
+std::vector<u32> CompareAndGo(const std::vector<u32>& target, size_t compare_at = 0, size_t target_at = 4) {
+    std::vector<u32> code(std::max(compare_at + 4, target_at + target.size() + 1), kSvc);  // an svc looks at the instruction after it
+    code[compare_at] = 0xEB03005F;
+    code[compare_at + 1] = 0x14000000 | (static_cast<u32>(target_at - compare_at - 1) & 0x03FFFFFF);
+    std::copy(target.begin(), target.end(), code.begin() + target_at);
     return code;
 }
 
@@ -435,13 +437,17 @@ TEST_CASE("Flags ahead: a handler goes on after a trap", "[a64][flags-ahead]") {
 }
 
 TEST_CASE("Flags ahead: saved blocks depend on the code that was looked at", "[a64][flags-ahead]") {
-    const auto writes = CompareAndGo(kWrites), reads = CompareAndGo(kReads);
+    // The code looked at after the compare or before it, near or as far away as it is looked for
+    const auto [compare_at, target_at] = GENERATE(table<size_t, size_t>({{0, 4}, {0, 900}, {0, 5000}, {0, 0xFFFF}, {900, 0}, {5000, 0}, {0xFFFF, 0}}));
+    CAPTURE(compare_at, target_at);
+    const auto writes = CompareAndGo(kWrites, compare_at, target_at), reads = CompareAndGo(kReads, compare_at, target_at);
+    const u64 compare = kCode + compare_at * 4, target = kCode + target_at * 4;
     const u64 end = kCode + writes.size() * 4;
     const std::vector<std::pair<u64, u64>> ranges{{kCode, end}};
-    const auto pretranslate = [](Process& process) {
+    const auto pretranslate = [&](Process& process) {
         std::vector<u64> successors;
-        REQUIRE(process.jit->PretranslateCollect(kCode, successors));
-        REQUIRE(process.jit->PretranslateCollect(kCode + 4 * 4, successors));
+        REQUIRE(process.jit->PretranslateCollect(compare, successors));
+        REQUIRE(process.jit->PretranslateCollect(target, successors));
     };
     const File cache{std::tmpfile(), &std::fclose}, region{std::tmpfile(), &std::fclose};
     std::vector<u8> data;
@@ -473,31 +479,31 @@ TEST_CASE("Flags ahead: saved blocks depend on the code that was looked at", "[a
             Process process{writes};
             load(process);
             REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, end) == 2);
-            REQUIRE(RunEqual(process) == 0);
+            REQUIRE(RunEqual(process, compare) == 0);
             // The registered block goes too, and the one that was not looked up yet
             process.env.code = reads;
-            process.jit->InvalidateCacheRange(kCode + 5 * 4, 4);
-            REQUIRE(RunEqual(process) == 1);
+            process.jit->InvalidateCacheRange(target + 4, 4);
+            REQUIRE(RunEqual(process, compare) == 1);
         }
         {
             Process process{reads};
             load(process);
             REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, end) == 2);
-            process.jit->InvalidateCacheRange(kCode + 5 * 4, 4);
-            REQUIRE(RunEqual(process) == 1);
+            process.jit->InvalidateCacheRange(target + 4, 4);
+            REQUIRE(RunEqual(process, compare) == 1);
         }
         {
             Process process{reads};
             load(process);
-            REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, kCode + 4 * 4) == 0);  // the rest is something else
-            REQUIRE(RunEqual(process) == 1);
+            REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, compare, compare + 4 * 4) == 0);  // the rest is something else
+            REQUIRE(RunEqual(process, compare) == 1);
         }
         {
             Process process{reads};
             load(process);
-            A64::Jit::DiscardCachedRange(*process.shared, kCode + 5 * 4, kCode + 6 * 4);
+            A64::Jit::DiscardCachedRange(*process.shared, target + 4, target + 8);
             REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, end) == 0);
-            REQUIRE(RunEqual(process) == 1);
+            REQUIRE(RunEqual(process, compare) == 1);
         }
     }
 }

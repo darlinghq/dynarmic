@@ -22,6 +22,8 @@ namespace Dynarmic::Backend::X64 {
 /// How far before and after a block the guest's code is looked at. A saved block has these distances in 16 bits, in
 /// instructions.
 constexpr u64 kFlagsAheadReach = 0xFFFF * 4;
+/// Most blocks depend on nothing farther than this from their own code. Tables of saved blocks have a list of the others.
+constexpr u64 kFlagsAheadNear = 1024 * 4;
 
 /// Where the guest's code after a block does not read NZCV before it writes it (UserConfig::flags_look_ahead).
 struct FlagsAhead {
