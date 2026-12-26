@@ -229,19 +229,14 @@ void EmitX64::EmitVectorGetElement16(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, dest);
 }
 
-// Whether the next instruction that reads inst's value is a scalar floating-point operation: it wants the value in
-// an XMM register, where a vector's element 0 already is
-static bool NextReaderIsFP(const EmitContext& ctx, IR::Inst* inst) {
-    size_t left = 32;
-    for (auto it = std::next(IR::Block::iterator{*inst}); it != ctx.block.end() && left != 0; ++it, --left) {
-        for (size_t i = 0; i < it->NumArgs(); ++i) {
-            const IR::Value arg = it->GetArg(i);
-            if (!arg.IsEmpty() && !arg.IsImmediate() && arg.GetInst() == inst) {
-                return it->GetOpcode() >= IR::Opcode::FPAbs16 && it->GetOpcode() < IR::Opcode::FPFixedU16ToSingle;
-            }
-        }
+// Element 0 of a vector register read as a scalar (GetS, GetD): that register already is the scalar.
+static bool DefineAsLowestElement(EmitContext& ctx, IR::Inst* inst, RegAlloc::ArgumentInfo& args, IR::Opcode get) {
+    if (inst->GetArg(0).GetInst()->GetOpcode() != get || !args[0].IsInXmm()) {
+        return false;
     }
-    return false;
+    ctx.reg_alloc.DefineValue(inst, args[0]);
+    inst->SetUpperZero();
+    return true;
 }
 
 void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
@@ -249,11 +244,15 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    if (index == 0 && code.HasHostFeature(HostFeature::SSE41) && NextReaderIsFP(ctx, inst)) {
+    if (index == 0 && DefineAsLowestElement(ctx, inst, args, IR::Opcode::A64GetS)) {
+        return;
+    }
+    if (index == 0 && code.HasHostFeature(HostFeature::SSE41) && NextReaderUsesXmm(ctx.block, inst)) {
         const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
         code.insertps(result, source, 0b00001110);  // the other elements zero
         ctx.reg_alloc.DefineValue(inst, result);
+        inst->SetUpperZero();
         return;
     }
 
@@ -277,11 +276,15 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0) {
-        if (NextReaderIsFP(ctx, inst)) {
+        if (DefineAsLowestElement(ctx, inst, args, IR::Opcode::A64GetD)) {
+            return;
+        }
+        if (NextReaderUsesXmm(ctx.block, inst)) {
             const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
             const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
             code.movq(result, source);
             ctx.reg_alloc.DefineValue(inst, result);
+            inst->SetUpperZero();
             return;
         }
         const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr().cvt64();

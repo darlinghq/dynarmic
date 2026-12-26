@@ -5,6 +5,7 @@
 
 #include <array>
 
+#include <boost/container/small_vector.hpp>
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/frontend/A64/a64_types.h"
@@ -15,6 +16,40 @@
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::Optimization {
+
+// A scalar floating-point instruction reads the lowest element of a register: where nothing else reads the value, it is
+// enough to load that element.
+static void NarrowVectorReads(IR::Block& block) {
+    struct Read {
+        IR::Inst* get;
+        size_t single = 0, dual = 0;
+    };
+    boost::container::small_vector<Read, 32> reads;
+    for (auto& inst : block) {
+        if (inst.GetOpcode() == IR::Opcode::A64GetQ && inst.HasUses()) {
+            reads.push_back({&inst});
+            continue;
+        }
+        const bool single = inst.GetOpcode() == IR::Opcode::VectorGetElement32;
+        if ((!single && inst.GetOpcode() != IR::Opcode::VectorGetElement64) || inst.GetArg(1).GetU8() != 0 || inst.GetArg(0).IsImmediate()) {
+            continue;
+        }
+        for (auto it = reads.rbegin(); it != reads.rend(); ++it) {
+            if (it->get == inst.GetArg(0).GetInst()) {
+                ++(single ? it->single : it->dual);
+                break;
+            }
+        }
+    }
+    for (const auto& read : reads) {
+        if (read.single + read.dual != read.get->UseCount()) {
+            continue;
+        }
+        const A64::Vec vec = read.get->GetArg(0).GetA64VecRef();
+        const auto get = block.PrependNewInst(IR::Block::iterator{*read.get}, read.dual != 0 ? IR::Opcode::A64GetD : IR::Opcode::A64GetS, {IR::Value{vec}});
+        read.get->ReplaceUsesWith(IR::Value{&*get});
+    }
+}
 
 void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
@@ -33,6 +68,7 @@ void A64GetSetElimination(IR::Block& block) {
         IR::Value register_value;
         TrackingType tracking_type;
         bool set_instruction_present = false;
+        bool written = false;  // register_value was written in this block, so the bits above it are zero
         Iterator last_set_instruction;
     };
     std::array<RegisterInfo, 31> reg_info;
@@ -49,6 +85,7 @@ void A64GetSetElimination(IR::Block& block) {
         info.register_value = value;
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
+        info.written = true;
         info.last_set_instruction = set_inst;
     };
 
@@ -75,7 +112,7 @@ void A64GetSetElimination(IR::Block& block) {
         }
 
         // Only a W *write* says the upper half is zero; a value known from a W read says nothing about it.
-        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.set_instruction_present) {
+        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.written) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
             return;
@@ -84,6 +121,22 @@ void A64GetSetElimination(IR::Block& block) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             return;
+        }
+
+        // The same for the views of a vector register. A value from SetD or GetD may have anything above its 64 bits.
+        const bool from_vector = info.tracking_type == TrackingType::S || info.tracking_type == TrackingType::D || info.tracking_type == TrackingType::Q;
+        const bool to_vector = tracking_type == TrackingType::S || tracking_type == TrackingType::D || tracking_type == TrackingType::Q;
+        if (from_vector && to_vector) {
+            const IR::U128 value{info.register_value};
+            ir.SetInsertionPointBefore(get_inst);
+            if (tracking_type == TrackingType::S || (info.tracking_type == TrackingType::S && info.written)) {
+                get_inst->ReplaceUsesWith(ir.ZeroExtendToQuad(ir.VectorGetElement(32, value, 0)));
+                return;
+            }
+            if (info.tracking_type == TrackingType::Q || (info.tracking_type == TrackingType::D && info.written)) {
+                get_inst->ReplaceUsesWith(ir.VectorZeroUpper(value));
+                return;
+            }
         }
 
         do_nothing();
@@ -195,6 +248,8 @@ void A64GetSetElimination(IR::Block& block) {
         }
         }
     }
+
+    NarrowVectorReads(block);
 }
 
 }  // namespace Dynarmic::Optimization

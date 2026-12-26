@@ -33,6 +33,25 @@ namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
 
+bool NextReaderUsesXmm(const IR::Block& block, IR::Inst* inst) {
+    size_t left = 32;
+    for (auto it = std::next(IR::Block::const_iterator{*inst}); it != block.end() && left != 0; ++it, --left) {
+        for (size_t i = 0; i < it->NumArgs(); ++i) {
+            const IR::Value arg = it->GetArg(i);
+            if (arg.IsEmpty() || arg.IsImmediate() || arg.GetInst() != inst) {
+                continue;
+            }
+            const IR::Opcode op = it->GetOpcode();
+            if (op == IR::Opcode::ZeroExtendWordToLong) {
+                inst = const_cast<IR::Inst*>(&*it);
+                break;
+            }
+            return op == IR::Opcode::ZeroExtendLongToQuad || (op >= IR::Opcode::FPAbs16 && op < IR::Opcode::FPFixedU16ToSingle);
+        }
+    }
+    return false;
+}
+
 EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block)
         : reg_alloc(reg_alloc), block(block) {}
 

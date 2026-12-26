@@ -1638,6 +1638,21 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: already zero-extended: the same register
         return;
     }
+    if (args[0].IsInXmm() && NextReaderUsesXmm(ctx.block, inst)) {
+        if (ctx.IsUpperZero(inst->GetArg(0))) {
+            ctx.reg_alloc.DefineValue(inst, args[0]);
+            inst->SetUpperZero();
+            return;
+        }
+        if (code.HasHostFeature(HostFeature::SSE41)) {
+            const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            code.insertps(result, source, 0b00001110);  // the other elements zero
+            ctx.reg_alloc.DefineValue(inst, result);
+            inst->SetUpperZero();
+            return;
+        }
+    }
     const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
     const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
     code.mov(result.cvt32(), source.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
@@ -1651,6 +1666,8 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
         code.movq(result, source);
         ctx.reg_alloc.DefineValue(inst, result);
+    } else if (args[0].IsInXmm() && ctx.IsUpperZero(inst->GetArg(0))) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(args[0]);
         code.movq(result, result);

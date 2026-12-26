@@ -121,12 +121,12 @@ A64EmitX64::FastDispatchStorage::FastDispatchStorage(BlockOfCode& code) : size(g
     }
     ASSERT(p != MAP_FAILED);
     NameVma(p, bytes, "a64:fastdispatch");
-    near = static_cast<u64*>(p);
+    near = reinterpret_cast<NearEntry*>(static_cast<u8*>(p) + kNearMaskBytes);
 }
 
 A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
     if (mapped) {
-        munmap(near, Bytes());
+        munmap(reinterpret_cast<u8*>(near) - kNearMaskBytes, Bytes());
     }
 }
 
@@ -135,6 +135,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     if (conf.shared_translations && GetBlockFillsFastDispatch() && fast_dispatch_table_size > kFirstFastDispatchEntries) {
         fast_dispatch_entries = kFirstFastDispatchEntries;  // else the emitted code fills it by itself
     }
+    SetNearEntries(FastDispatchEntries() < fast_dispatch_table_size ? kFirstNearEntries : kNearEntries);
     check_unread_flags = conf.check_unread_flags;
     GenMemory128Accessors();
     GenFastmemFallbacks();
@@ -895,9 +896,10 @@ std::string UniqueTmpPath(const std::string& base) {
 // A64JC04: reloc table + fastmem sites with callback rebound by fallback key (not absolute prelude addr).
 // A64JC05: also persist the x86 constant pool (RIP targets from movi/FP immediates).
 // A64JC06: block link sites (target, site offset, kind) so loaded blocks are linked, not dispatched (Speed 5).
-constexpr char kPersistMagic[8] = {'A', '6', '4', 'J', 'C', '0', '6', '\0'};
+// A64JC07: the probe of the small dispatch table in the code reads entries of two words.
+constexpr char kPersistMagic[8] = {'A', '6', '4', 'J', 'C', '0', '7', '\0'};
 // x86Sim Speed 18: one chunk (library / executable) of a chunked AOT image, see SaveChunk / AssembleChunks.
-constexpr char kChunkMagic[8] = {'A', '6', '4', 'C', 'K', '0', '1', '\0'};
+constexpr char kChunkMagic[8] = {'A', '6', '4', 'C', 'K', '0', '2', '\0'};
 constexpr u64 kWholeSlab = ~0ull;
 
 // The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
@@ -1290,13 +1292,15 @@ std::vector<u64> A64EmitX64::ReadPersistentDescriptors(const std::string& path, 
         return out;
     }
     PersistHeader hdr{};
-    // Hot sets outlive the format: A64JC05 files have the same layout up to n_links (8 bytes shorter header).
+    // Hot sets outlive the format: A64JC05 files have the same layout up to n_links (8 bytes shorter header), A64JC06 files
+    // other code only.
     const bool ok = std::fread(&hdr, sizeof hdr, 1, f) == 1;
     const bool v5 = ok && std::memcmp(hdr.magic, "A64JC05", 8) == 0;
     if (v5) {
         std::fseek(f, static_cast<long>(sizeof hdr - sizeof hdr.n_links), SEEK_SET);
     }
-    if (ok && (v5 || std::memcmp(hdr.magic, kPersistMagic, 8) == 0) &&
+    const bool v6 = ok && std::memcmp(hdr.magic, "A64JC06", 8) == 0;
+    if (ok && (v5 || v6 || std::memcmp(hdr.magic, kPersistMagic, 8) == 0) &&
         (build_id == 0 || hdr.build_id == build_id) && std::memcmp(hdr.uuid, cache_uuid, 16) == 0) {
         out.reserve(hdr.n_blocks);
         for (u64 i = 0; i < hdr.n_blocks; i++) {
@@ -2389,9 +2393,8 @@ void A64EmitX64::ClearCache() {
     block_ranges.ClearCache();
     ClearFastDispatchTable();
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {  // threads may be in the handler that fills it, as in Unpatch
-        const u64 empty = NextNearEmpty();
-        for (size_t i = 0; i < kNearEntries; i++) {
-            __atomic_store_n(&fast_dispatch_table.near[i], empty, __ATOMIC_RELEASE);
+        for (size_t i = 0; i < near_entries; i++) {
+            EmptyNearEntry(i);
         }
     }
     fastmem_patch_info.ClearDynamic();  // other threads may still run the image's code
@@ -2644,6 +2647,7 @@ void A64EmitX64::GrowFastDispatchTable() {
     code.EnableWriting();
     __atomic_store_n(fast_dispatch_mask_imm, FastDispatchMask(before * 2), __ATOMIC_RELEASE);
     code.DisableWriting();
+    SetNearEntries(std::min(near_entries * 2, kNearEntries));
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -2654,7 +2658,22 @@ void A64EmitX64::ClearFastDispatchTable() {
     // per process; a concurrent reader sees either the old entry or zeros (a miss).
     // the large table first: a thread that moves an entry of it to the small one looks at it again after that
     madvise(fast_dispatch_table.data(), fast_dispatch_table_size * sizeof(FastDispatchEntry), MADV_DONTNEED);
-    madvise(fast_dispatch_table.near, kNearEntries * sizeof(u64), MADV_DONTNEED);
+    constexpr size_t kPage = 4096, kStored = kPage / sizeof(NearEntry);
+    for (size_t i = 0; i < kStored; i++) {  // zeros would be an entry for PC 0 in the first place
+        EmptyNearEntry(i);
+    }
+    madvise(fast_dispatch_table.near + kStored, kNearEntries * sizeof(NearEntry) - kPage, MADV_DONTNEED);
+}
+
+void A64EmitX64::SetNearEntries(size_t entries) {
+    near_entries = entries;
+    __atomic_store_n(fast_dispatch_table.NearMask(), static_cast<u32>((entries - 1) * 4), __ATOMIC_RELEASE);
+}
+
+void A64EmitX64::EmptyNearEntry(size_t index) {
+    static_assert(NearIndex(0, kFirstNearEntries) == 0 && NearIndex(4, kFirstNearEntries) == 1);
+    const u64 pc = index == 0 ? 4 : 0;  // one that is not looked up in this place
+    FastDispatchStore16(&fast_dispatch_table.near[index], _mm_set_epi64x(static_cast<s64>(++near_empty), static_cast<s64>(pc)));
 }
 
 void A64EmitX64::EmitPinnedStore() {
@@ -2801,37 +2820,28 @@ void A64EmitX64::GenTerminalHandlers() {
             code.mov(rcx, rbx);  // NearIndex
             code.shr(rcx, 21);
             code.xor_(ecx, ebx);
-            code.and_(ecx, static_cast<u32>((kNearEntries - 1) * 4));
-            code.lea(rcx, ptr[rdi + rcx * 2]);
-            code.mov(r8, qword[rcx]);  // before the large table's entry, see below
+            code.and_(ecx, dword[rdi - 4]);
+            code.lea(rdi, ptr[rdi + rcx * 4]);
+            code.movdqa(xmm1, xword[rdi]);  // before the large table's entry, see below
             code.movdqa(xmm0, xword[rdx]);
             code.movq(rax, xmm0);
             code.not_(rax);
             code.cmp(rbx, rax);
             code.jne(shared_miss);
-            code.pextrq(rax, xmm0, 1);
+            code.pextrq(rcx, xmm0, 1);
             // The entry goes to the small table too. Another thread may be invalidating the block: it clears this table's
             // entry first, then the small one's, with a value that was never there (Unpatch). So if the block was still
             // here, the small entry read before that is still there only if nobody invalidated the block since.
             Xbyak::Label go;
-            code.mov(r10, rax);
-            code.mov(r9, rbx);
-            code.shr(r9, 49);
-            code.jnz(go);  // another FPCR, or a PC that does not fit
-            code.test(bl, 3);
-            code.jnz(go);
-            code.sub(rdi, rax);
-            code.mov(r9, rdi);
-            code.shr(r9, 32);
-            code.jnz(go);  // code above the table or more than 4 GB below
-            code.shl(rdi, 32);
-            code.shr(rbx, 17);
-            code.or_(rdi, rbx);
-            code.mov(rax, r8);
+            code.mov(rax, rbx);
+            code.shr(rax, 49);
+            code.jnz(go);  // another FPCR
+            code.movq(rax, xmm1);
+            code.pextrq(rdx, xmm1, 1);
             code.lock();
-            code.cmpxchg(qword[rcx], rdi);
+            code.cmpxchg16b(xword[rdi]);  // rcx:rbx
             code.L(go);
-            code.jmp(r10);
+            code.jmp(rcx);
             code.L(shared_miss);
             // Forward links to untranslated code come here without a halt check: stop before translating, so a
             // thread running into new code still sees HaltExecution (a full cache's low water halt among them). The
@@ -4085,6 +4095,8 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
 // objc_msgSend's IMP): every site has its own jump, which the host's indirect predictor keys on. The hit path only: a miss
 // goes to the shared handler, which looks in the large table and fills the small one. The table's address is relocated.
 // Only for code that runs with an FPCR of 0, as nearly all does: the entries are blocks for that one.
+// The entry is read by one aligned 16-byte load, as in the large table: with a compare of its PC in memory and a jump through
+// its other half, a thread that replaces the entry in between would send this one to the code of another PC.
 bool A64EmitX64::NearDispatch(IR::LocationDescriptor location) const {
     return conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch) && code.HasHostFeature(HostFeature::SSE42) &&
            !block_sets_fpcr && (A64::LocationDescriptor{location}.FPCR().Value() & A64::LocationDescriptor::fpcr_mask) == 0;
@@ -4093,21 +4105,19 @@ bool A64EmitX64::NearDispatch(IR::LocationDescriptor location) const {
 // rax: the guest PC, kept. Leaves the code's address in rsi.
 void A64EmitX64::EmitNearDispatchProbe(Xbyak::Label& miss) {
     EmitMovAbs64(rsi, reinterpret_cast<u64>(fast_dispatch_table.near), RelocKind::FastDispatchTable);
-    code.test(al, 3);  // no entry is for such a PC, and the index would not tell
-    code.jnz(miss, code.T_NEAR);
-    code.mov(rcx, rax);  // NearIndex
-    code.shr(rcx, 21);
+    if (code.HasHostFeature(HostFeature::BMI2)) {  // NearIndex
+        code.rorx(rcx, rax, 21);
+    } else {
+        code.mov(rcx, rax);
+        code.shr(rcx, 21);
+    }
     code.xor_(ecx, eax);
-    code.and_(ecx, static_cast<u32>((kNearEntries - 1) * 4));
-    code.mov(rdx, rax);
-    code.shr(rdx, 17);
-    code.mov(rcx, qword[rsi + rcx * 2]);
-    code.mov(edi, ecx);
-    code.cmp(rdi, rdx);
+    code.and_(ecx, dword[rsi - 4]);
+    code.movdqa(xmm0, xword[rsi + rcx * 4]);
+    code.movq(rdx, xmm0);
+    code.cmp(rdx, rax);
     code.jne(miss, code.T_NEAR);
-    code.shr(rcx, 32);
-    code.jz(miss, code.T_NEAR);  // empty (PC 0)
-    code.sub(rsi, rcx);
+    code.pextrq(rsi, xmm0, 1);
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -4234,7 +4244,9 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
             entry = {};
         }
         // after the large table's entry, see there (GenTerminalHandlers); a location with another FPCR is in the large one only
-        __atomic_store_n(&fast_dispatch_table.near[NearIndex(location.Value())], NextNearEmpty(), __ATOMIC_RELEASE);
+        for (size_t entries = std::min(kFirstNearEntries, near_entries); entries <= near_entries; entries *= 2) {
+            EmptyNearEntry(NearIndex(location.Value(), entries));
+        }
         code.EnableWriting();
     }
 }

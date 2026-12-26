@@ -33,7 +33,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '3'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '4'};
 
 struct Header {
     char magic[8];
@@ -190,6 +190,7 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     }
     MixInto(h, code.GetConstantPoolTotalBytes());
     MixInto(h, fast_dispatch_table_size);
+    MixInto(h, conf.fold_addresses_with_halt_check);  // not a layout, but another kind of code
     // not a layout, but what the blocks assume of the code around them
     MixInto(h, conf.flags_look_ahead ? 1 + conf.flags_undefined_across_calls + 2 * conf.check_unread_flags : 0);
     return h;
@@ -1014,7 +1015,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '4'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '5'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {

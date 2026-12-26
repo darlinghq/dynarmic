@@ -338,6 +338,13 @@ struct UserConfig {
     /// for exit after every data memory access by the emulated program.
     bool check_halt_on_memory_access = false;
 
+    /// With check_halt_on_memory_access and fastmem_unchecked: whether an offset or an index that only plain loads and
+    /// stores use becomes part of their host operand ([base + offset], [base + index * scale]) instead of an
+    /// instruction before them. The guest state at a fault is the same: the fault handler works out the address for the
+    /// fallback and puts the register it borrows for it back afterwards. Without check_halt_on_memory_access this is
+    /// always done. Part of the key of saved translations.
+    bool fold_addresses_with_halt_check = false;
+
     /// This option allows you to disable cycle counting. If this is set to false,
     /// AddTicks and GetTicksRemaining are never called, and no cycle counting is done.
     bool enable_cycle_counting = true;
