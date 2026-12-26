@@ -565,6 +565,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         terminal_links.clear();
         terminal_cold.clear();
     }
+    fastmem_recompile_markers.Commit();
 
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
@@ -2380,10 +2381,9 @@ void A64EmitX64::ClearCache() {
         }
     }
     fastmem_patch_info.ClearDynamic();  // other threads may still run the image's code
-    fastmem_recompile_markers.clear();
+    fastmem_recompile_markers.Clear();
     atomic_restart_sites.clear();
-    loaded_markers.clear();
-    loaded_markers.shrink_to_fit();
+    loaded_markers.Clear();
     loaded_restarts.clear();
     loaded_restarts.shrink_to_fit();
     UnloadImageRegions();
@@ -2427,7 +2427,7 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     patch_information.Release();
     block_ranges.ClearCache();
     fastmem_patch_info.ClearDynamic();
-    decltype(fastmem_recompile_markers){}.swap(fastmem_recompile_markers);
+    fastmem_recompile_markers.Clear();
     decltype(reloc_entries){}.swap(reloc_entries);
     ClearFastDispatchTable();
     // Their code: the whole pages within [lo, hi) of the main slab, but those of pinned code (the interpreter stub).
@@ -2469,14 +2469,9 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
 }
 
 std::optional<A64EmitX64::DoNotFastmemMarker> A64EmitX64::FindRecompileMarker(u64 rip) const {
-    if (const auto it = fastmem_recompile_markers.find(rip); it != fastmem_recompile_markers.end()) {
-        return it->second;
-    }
-    if (!loaded_markers.empty() && rip >= loaded_sites_base && rip - loaded_sites_base <= 0xFFFFFFFFu) {
-        const u32 off = static_cast<u32>(rip - loaded_sites_base);
-        const auto it = std::lower_bound(loaded_markers.begin(), loaded_markers.end(), off, [](const LoadedMarker& m, u32 o) { return m.site_off < o; });
-        if (it != loaded_markers.end() && it->site_off == off) {
-            return DoNotFastmemMarker{IR::LocationDescriptor{it->block_desc}, it->inst};
+    for (const RecompileMarkerTable* table : {&fastmem_recompile_markers, &loaded_markers}) {
+        if (const auto marker = table->Find(rip)) {
+            return DoNotFastmemMarker{IR::LocationDescriptor{marker->block}, marker->inst};
         }
     }
     if (const LoadedRegion* r = RegionAt(rip)) {

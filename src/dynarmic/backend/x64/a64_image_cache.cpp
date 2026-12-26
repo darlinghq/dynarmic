@@ -423,23 +423,20 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         fastmem_patch_info.ForEachLoaded(save_fm);
 
         std::vector<std::pair<u32, FileMarker>> marker_sites;
-        for (const auto& [rip, marker] : fastmem_recompile_markers) {
+        const auto save_marker = [&](u64 rip, RecompileMarkerTable::Marker marker) {
             if (rip < begin_u || rip >= begin_u + code_size) {
-                continue;
+                return;
             }
             if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
-                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), std::get<1>(marker), std::get<0>(marker).Value()}});
+                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), marker.inst, marker.block}});
             }
-        }
-        for (const auto& m : loaded_markers) {
-            const u64 rip = loaded_sites_base + m.site_off;
-            if (rip < begin_u || rip >= begin_u + code_size || fastmem_recompile_markers.count(rip)) {
-                continue;
+        };
+        fastmem_recompile_markers.ForEach(save_marker);
+        loaded_markers.ForEach([&](u64 rip, RecompileMarkerTable::Marker marker) {
+            if (!fastmem_recompile_markers.Find(rip)) {
+                save_marker(rip, marker);
             }
-            if (const ptrdiff_t c = find(rip - begin_u, 1); c >= 0) {
-                marker_sites.push_back({static_cast<u32>(c), FileMarker{static_cast<u32>(rip - begin_u), m.inst, m.block_desc}});
-            }
-        }
+        });
         std::vector<std::pair<u32, FileRestart>> restart_sites;
         for (const auto& [rip, r] : atomic_restart_sites) {
             if (rip < begin_u || rip >= begin_u + code_size) {
@@ -549,6 +546,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
                 markers.push_back(m);
             }
         }
+        std::sort(markers.begin(), markers.end(), [](const FileMarker& a, const FileMarker& b) { return a.site_off < b.site_off; });
         for (const auto& [c, r] : restart_sites) {
             if (kept(c)) {
                 restarts.push_back(r);
@@ -639,7 +637,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 
 size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id) {
     // One file per emitter: the loaded side tables are a single sorted array each.
-    if (!code.HostCallStack() || size < sizeof(Header) || fastmem_patch_info.loaded_size() || !loaded_markers.empty() ||
+    if (!code.HostCallStack() || size < sizeof(Header) || fastmem_patch_info.loaded_size() || loaded_markers.size() ||
         !loaded_restarts.empty()) {
         return 0;
     }
@@ -805,13 +803,8 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     }
     fastmem_patch_info.SetLoaded(begin_u, std::move(fm_loaded), std::move(fm_callbacks));
     loaded_sites_base = begin_u;
-    loaded_markers.reserve(markers.size());
     for (const auto& m : markers) {
-        loaded_markers.push_back(LoadedMarker{m.site_off, m.inst, m.block_desc});
-    }
-    const auto marker_order = [](const LoadedMarker& a, const LoadedMarker& b) { return a.site_off < b.site_off; };
-    if (!std::is_sorted(loaded_markers.begin(), loaded_markers.end(), marker_order)) {
-        std::sort(loaded_markers.begin(), loaded_markers.end(), marker_order);
+        loaded_markers.Append(begin_u + m.site_off, {m.block_desc, m.inst});
     }
     loaded_restarts.reserve(restarts.size());
     for (const auto& r : restarts) {
@@ -1205,13 +1198,13 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             fm_sites.push_back({static_cast<u32>(c), e});
         });
         std::vector<std::pair<u32, LoadedMarker>> marker_sites;
-        for (const auto& [rip, marker] : fastmem_recompile_markers) {
+        fastmem_recompile_markers.ForEach([&](u64 rip, RecompileMarkerTable::Marker marker) {
             if (in_region(rip, 1)) {
                 if (const ptrdiff_t c = find(rip - lo_u, 1); c >= 0) {
-                    marker_sites.push_back({static_cast<u32>(c), LoadedMarker{static_cast<u32>(rip - lo_u), std::get<1>(marker), std::get<0>(marker).Value()}});
+                    marker_sites.push_back({static_cast<u32>(c), LoadedMarker{static_cast<u32>(rip - lo_u), marker.inst, marker.block}});
                 }
             }
-        }
+        });
         std::vector<std::pair<u32, LoadedRestart>> restart_sites;
         for (const auto& [rip, r] : atomic_restart_sites) {
             if (in_region(rip, 1)) {
