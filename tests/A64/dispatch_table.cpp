@@ -51,6 +51,7 @@ struct Code {
 struct Env final : A64::UserCallbacks {
     static inline thread_local A64::Jit* jit = nullptr;  // the one this thread runs
     static inline thread_local bool done = false;
+    static inline thread_local u64 exception_pc = ~u64(1);
     const Code* code = nullptr;
     const std::unordered_map<u64, u32>* scattered = nullptr;  // in place of code
 
@@ -76,7 +77,8 @@ struct Env final : A64::UserCallbacks {
         done = true;
         jit->HaltExecution();
     }
-    void ExceptionRaised(u64, A64::Exception) override {
+    void ExceptionRaised(u64 pc, A64::Exception) override {
+        exception_pc = pc;
         done = true;
         jit->HaltExecution();
     }
@@ -223,4 +225,88 @@ TEST_CASE("Dispatch table: blocks that share an entry do not miss forever", "[a6
     }
     // Two misses for the first runs of each block, and a few for each pair that shares an entry; not one in every run.
     REQUIRE(A64::Jit::GetSharedStats(*machine.shared).thunk < blocks.size() * 21 / 10);
+}
+
+// Pairs of blocks with one place in the small table: the entry changes all the time, while threads read it.
+TEST_CASE("Dispatch table: threads replace each other's entries", "[a64][dispatch-table]") {
+    constexpr size_t kChain = 64, kChains = 8;
+    constexpr u64 kBase = 0x4000'0000;
+    // The place is ((pc ^ (pc >> 21)) >> 2) % 32768: bit 25 + n of the PC and bit 4 + n make up for each other.
+    const auto address = [](size_t chain, size_t i) { return (kBase + i * 16) ^ (u64(chain) << 25) ^ (u64(chain) << 4); };
+    std::unordered_map<u64, u32> words;
+    for (size_t chain = 0; chain < kChains; chain++) {
+        for (size_t i = 0; i < kChain; i++) {
+            const u64 at = address(chain, i);
+            if (i == kChain - 1) {
+                words[at] = kSvc;
+                continue;
+            }
+            const u32 next = static_cast<u32>(address(chain, i + 1));
+            words[at] = 0x91000021 | u32(chain * 100 + 1) << 10;     // add x1, x1, #n
+            words[at + 4] = 0xD2800009 | (next & 0xFFFF) << 5;       // movz x9, #next[15:0]
+            words[at + 8] = 0xF2A00009 | (next >> 16) << 5;          // movk x9, #next[31:16], lsl #16
+            words[at + 12] = 0xD61F0120;                             // br x9
+        }
+    }
+    Machine machine{1};
+    machine.env.scattered = &words;
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> wrong{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < Machine::kCpus; t++) {
+        threads.emplace_back([&, t] {
+            std::mt19937 rng{static_cast<u32>(t)};
+            for (int run = 0; run < 100000; run++) {
+                const size_t chain = rng() % kChains, first = rng() % kChain;
+                wrong += machine.cpus[t].RunAt(address(chain, first)) != (kChain - 1 - first) * (chain * 100 + 1);
+            }
+        });
+    }
+    std::thread invalidator{[&] {
+        std::mt19937 rng{99};
+        // Shared code is never freed, so not until the cache is full.
+        for (int k = 0; !stop && A64::Jit::SpaceRemaining(*machine.shared) > 16 * 1024 * 1024; k++) {
+            if (k % 2000 == 1999) {
+                machine.cpus[0].jit->ClearCache();
+            } else {
+                machine.cpus[0].jit->InvalidateCacheRange(address(rng() % kChains, rng() % kChain), 4);
+            }
+            std::this_thread::yield();
+        }
+    }};
+    for (auto& t : threads) {
+        t.join();
+    }
+    stop = true;
+    invalidator.join();
+    REQUIRE(wrong == 0);
+}
+
+TEST_CASE("Dispatch table: branches to where no code can be", "[a64][dispatch-table]") {
+    // An empty entry is for none of them, neither in a table that was never written nor after blocks are gone from it.
+    std::unordered_map<u64, u32> words{{kCode, 0xD61F0120}};  // br x9
+    Machine machine{1};
+    machine.env.scattered = &words;
+    auto& cpu = machine.cpus[0];
+    for (const bool filled : {false, true}) {
+        CAPTURE(filled);
+        for (const u64 target : {u64(0), u64(4), u64(8), ~u64(0) & ~u64(3), u64(0x7FFF'FFFF'FFFC), u64(kCode - 4)}) {
+            CAPTURE(target);
+            for (int run = 0; run < 3; run++) {
+                cpu.jit->SetRegister(9, target);
+                cpu.jit->SetPC(kCode);
+                Env::jit = &*cpu.jit;
+                Env::done = false;
+                Env::exception_pc = 1;
+                while (!Env::done) {
+                    cpu.jit->Run();
+                }
+                REQUIRE((Env::exception_pc << 8 | 0xFF) == (target << 8 | 0xFF));
+                if (filled) {
+                    cpu.jit->InvalidateCacheRange(target, 4);
+                }
+            }
+        }
+        cpu.jit->ClearCache();
+    }
 }
