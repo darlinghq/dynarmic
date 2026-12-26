@@ -28,7 +28,9 @@ constexpr u32 kStr = 0xF9000000, kLdr = 0xF9400000;                          // 
 constexpr u32 kStlr = 0xC89FFC00, kStlur = 0xD9000000;                       // [Xn]
 constexpr u32 kLdar = 0xC8DFFC00, kLdaxr = 0xC85FFC00, kLdapr = 0xF8BFC000;  // [Xn]
 constexpr u32 kLdlar = 0xC8DF7C00, kLdapur = 0xD9400000;                     // [Xn]
+constexpr u32 kStllr = 0xC89F7C00, kLdarW = 0x88DFFC00;                      // [Xn]
 constexpr u32 kLdadda = 0xF8BF0000;                                          // adds xzr
+constexpr u32 kSwpl = 0xF8608000, kLdaddal = 0xF8E00000;                                        // Xs is still to be filled in
 constexpr u32 kDmbIsh = 0xD5033BBF;
 
 u32 On(u32 insn, u32 reg, u32 base) { return insn | base << 5 | reg; }
@@ -154,7 +156,10 @@ size_t Rounds() {
 size_t StoreBuffering(std::vector<u32> store, std::vector<u32> load, bool fence, bool interpreted = false) {
     const auto body = [&](u32 mine, u32 other) {
         std::vector<u32> code;
-        for (const u32 i : store) code.push_back(i == kDmbIsh ? i : On(i, 5, mine));
+        for (const u32 i : store) {
+            const bool swap = i == kSwpl;  // stores another register than the one it loads
+            code.push_back(i == kDmbIsh ? i : swap ? On(i | 5 << 16, 12, mine) : On(i, 5, mine));
+        }
         for (const u32 i : load) code.push_back(i == kDmbIsh ? i : On(i, 10, other));
         return code;
     };
@@ -172,12 +177,14 @@ size_t StoreBuffering(std::vector<u32> store, std::vector<u32> load, bool fence,
 TEST_CASE("Memory order: a load-acquire stays behind a store-release", "[a64][memory-order]") {
     for (const bool fence : {false, true}) {
         for (const bool interpreted : {false, true}) {
-            for (const u32 store : {kStlr, kStlur}) {
+            for (const u32 store : {kStlr, kStlur, kStllr, kSwpl}) {
                 CAPTURE(fence, interpreted, store);
                 CHECK(StoreBuffering({store}, {kLdar}, fence, interpreted) == 0);
+                CHECK(StoreBuffering({store}, {kLdarW}, fence, interpreted) == 0);
                 CHECK(StoreBuffering({store}, {kLdaxr}, fence) == 0);
                 CHECK(StoreBuffering({store}, {kLdlar}, fence) == 0);
                 CHECK(StoreBuffering({store}, {kLdadda}, fence) == 0);
+                CHECK(StoreBuffering({store}, {kLdaddal | 31 << 16}, fence) == 0);
             }
             CHECK(StoreBuffering({kStlr}, {kDmbIsh, kLdapr}, fence, interpreted) == 0);
             CHECK(StoreBuffering({kStr, kDmbIsh}, {kLdr}, fence, interpreted) == 0);
@@ -208,6 +215,22 @@ TEST_CASE("Memory order: message passing", "[a64][memory-order]") {
                 }
                 CHECK(late == 0);
             }
+        }
+    }
+}
+
+TEST_CASE("Memory order: load buffering", "[a64][memory-order]") {
+    for (const bool fence : {false, true}) {
+        for (const u32 load : {kLdr, kLdar, kLdapr}) {
+            CAPTURE(fence, load);
+            // Each thread stores after it has loaded what the other one stores: not both can have seen the other's store
+            Thread a{{On(load, 10, 1), On(load == kLdr ? kStlr : kStr, 5, 0)}}, b{{On(load, 10, 0), On(load == kLdr ? kStlr : kStr, 5, 1)}};
+            RunThreads({&a, &b}, Rounds(), fence);
+            size_t both = 0;
+            for (size_t k = 1; k < a.x10.size(); k++) {
+                both += a.x10[k] >= k && b.x10[k] >= k;
+            }
+            CHECK(both == 0);
         }
     }
 }
