@@ -181,7 +181,7 @@ struct Process {
             seen.emplace_back(env.trap.value_or(jit->GetPC()), jit->GetRegisters());
             if (fault) {
                 env.faults = false;
-                seen.back().second[env.code[(jit->GetPC() - kCode) / 4] & 31] = 0;  // what a load that faults leaves there is not defined
+                seen.back().second[env.code[(jit->GetPC() - kCode) / 4] & 31] = 0;  // a load that faults only keeps the registers of its address
             }
             if (const auto pc = std::exchange(env.trap, std::nullopt)) {
                 jit->SetPC(*pc + 4);
