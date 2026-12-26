@@ -228,24 +228,27 @@ protected:
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
     // Before it a small table that the code of indirect jumps reads itself (EmitNearDispatchProbe): what cost most in an
-    // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC from
-    // bit 17 on (any PC below 2^49) and, in the upper half, how far the code is below the table; that half 0: empty. The
-    // index is the rest of the PC (its bits 2 to 16) with bits from 21 on mixed in: libraries that start at round addresses
-    // have their code at the same low bits. Index and entry together still tell the whole PC (NearIndex).
+    // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC and its
+    // code, written and read as one aligned 16-byte access. The index has bits from 21 on mixed in: libraries that start at
+    // round addresses have their code at the same low bits. 512 KB if every page of it is used.
+    struct alignas(16) NearEntry {
+        u64 pc;
+        u64 code;
+    };
     static constexpr size_t kNearEntries = 32768;
-    static size_t NearIndex(u64 pc) { return ((pc ^ (pc >> 21)) >> 2) & (kNearEntries - 1); }
+    static constexpr size_t NearIndex(u64 pc) { return ((pc ^ (pc >> 21)) >> 2) & (kNearEntries - 1); }
     struct FastDispatchStorage {
         explicit FastDispatchStorage(BlockOfCode& code);
         ~FastDispatchStorage();
         FastDispatchEntry* data() const { return reinterpret_cast<FastDispatchEntry*>(near + kNearEntries); }
-        size_t Bytes() const { return kNearEntries * sizeof(u64) + size * sizeof(FastDispatchEntry); }
+        size_t Bytes() const { return kNearEntries * sizeof(NearEntry) + size * sizeof(FastDispatchEntry); }
         size_t size;
-        u64* near;
+        NearEntry* near;
         bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
-    // An empty entry, a new one each time (GenTerminalHandlers): below 4 GB / 4, where no guest code is. Under the lock
-    u64 NextNearEmpty() { return near_empty = (near_empty + 1) & 0x3FFF'FFFF; }
-    u32 near_empty = 0;
+    // Stores an empty entry, a new one each time (GenTerminalHandlers). Under the lock
+    void EmptyNearEntry(size_t index);
+    u64 near_empty = 0;
     void ClearFastDispatchTable();
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
     static size_t GuestRegOffset(int guest) {
