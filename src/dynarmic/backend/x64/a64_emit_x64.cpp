@@ -91,6 +91,10 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
     return fpcr_controlled ? Location().FPCR() : Location().FPCR().ASIMDStandardValue();
 }
 
+// Moves an immediate or the displacement of a link: a CS prefix, which jumps, calls and operations on registers ignore,
+// where a nop would be an instruction more.
+static constexpr u8 kLinkPadding = 0x2E;
+
 static size_t g_fd_entries = 0x40000;
 
 void SetFastDispatchEntries(size_t n) {
@@ -128,6 +132,9 @@ A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+    if (conf.shared_translations && GetBlockFillsFastDispatch() && fast_dispatch_table_size > kFirstFastDispatchEntries) {
+        fast_dispatch_entries = kFirstFastDispatchEntries;  // else the emitted code fills it by itself
+    }
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenFoldedFixups();
@@ -683,9 +690,6 @@ bool A64EmitX64::JoinFinalJump(const IR::Block& block) {
     code.SetCodePtr(final_jump->start);
     return true;
 }
-
-// Moves the displacement of a link: a CS prefix, which jumps and calls ignore, where a nop would be an instruction more.
-static constexpr u8 kLinkPadding = 0x2E;
 
 void A64EmitX64::RestoreFinalJump(const FinalJump& jump) {
     ASSERT(code.getCurr<const u8*>() >= jump.site + 5);
@@ -2570,7 +2574,7 @@ A64EmitX64::FastDispatchEntry* A64EmitX64::FastDispatchSlot(u64 location_descrip
     if (code.HasHostFeature(HostFeature::SSE42)) {
         h = FastDispatchCrc(location_descriptor, base);
     }
-    return reinterpret_cast<FastDispatchEntry*>(base + (static_cast<u32>(h) & static_cast<u32>(fast_dispatch_table_mask)));
+    return reinterpret_cast<FastDispatchEntry*>(base + (static_cast<u32>(h) & FastDispatchMask(FastDispatchEntries())));
 }
 
 bool A64EmitX64::GetBlockFillsFastDispatch() {
@@ -2604,8 +2608,37 @@ CodePtr A64EmitX64::FastDispatchProbe(u64 location_descriptor) const {
 }
 
 void A64EmitX64::FastDispatchFill(u64 location_descriptor, CodePtr code_ptr) {
+    if (FastDispatchEntries() < fast_dispatch_table_size) {
+        const u64 key = FastDispatchSlot(location_descriptor)->location_descriptor;
+        if (key != 0 && key != ~location_descriptor && ++fast_dispatch_replaced > FastDispatchEntries() / 8) {
+            GrowFastDispatchTable();
+        }
+    }
     FastDispatchStore16(FastDispatchSlot(location_descriptor),
                         _mm_set_epi64x(static_cast<s64>(reinterpret_cast<u64>(code_ptr)), static_cast<s64>(~location_descriptor)));
+}
+
+// Doubles the part of the table in use. Under the lock, like every change to an entry; other threads may be looking up.
+// The entries that belong into the new half are moved there, so that a block has one place in the table at any time and is
+// gone from it once that is cleared (Unpatch). A thread that still has the old mask finds nothing in the old place.
+void A64EmitX64::GrowFastDispatchTable() {
+    const size_t before = FastDispatchEntries();
+    fast_dispatch_replaced = 0;
+    fast_dispatch_entries.store(before * 2, std::memory_order_relaxed);
+    FastDispatchEntry* const table = fast_dispatch_table.data();
+    for (size_t i = 0; i < before; i++) {
+        if (table[i].location_descriptor == 0) {
+            continue;
+        }
+        FastDispatchEntry* const slot = FastDispatchSlot(~table[i].location_descriptor);
+        if (slot != &table[i]) {
+            FastDispatchStore16(slot, FastDispatchLoad16(&table[i]));
+            FastDispatchStore16(&table[i], _mm_setzero_si128());
+        }
+    }
+    code.EnableWriting();
+    __atomic_store_n(fast_dispatch_mask_imm, FastDispatchMask(before * 2), __ATOMIC_RELEASE);
+    code.DisableWriting();
 }
 
 void A64EmitX64::ClearFastDispatchTable() {
@@ -2746,7 +2779,14 @@ void A64EmitX64::GenTerminalHandlers() {
         if (code.HasHostFeature(HostFeature::SSE42)) {
             code.crc32(rdx, rsi);
         }
-        code.and_(edx, fast_dispatch_table_mask);
+        // GrowFastDispatchTable changes the mask while threads run this: it has to be aligned, so that they see the old or
+        // the new one, hence the prefixes (as for links).
+        while ((reinterpret_cast<uintptr_t>(code.getCurr()) + 2) % sizeof(u32) != 0) {
+            code.db(kLinkPadding);
+        }
+        code.and_(edx, FastDispatchMask(FastDispatchEntries()));
+        fast_dispatch_mask_imm = reinterpret_cast<u32*>(code.getCurr<uintptr_t>() - sizeof(u32));
+        ASSERT(*fast_dispatch_mask_imm == FastDispatchMask(FastDispatchEntries()));
         code.lea(rdx, ptr[rsi + rdx]);
         if (conf.shared_translations) {
             // Entries are read and written as one aligned 16-byte access (atomic on AVX-capable x86): another
@@ -2831,17 +2871,6 @@ void A64EmitX64::GenTerminalHandlers() {
         code.mov(ptr[rdx + offsetof(FastDispatchEntry, code_ptr)], rax);
         code.jmp(rax);
         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint");
-
-        code.align();
-        fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
-        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.data()));
-        if (code.HasHostFeature(HostFeature::SSE42)) {
-            code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
-        }
-        code.and_(code.ABI_PARAM1.cvt32(), fast_dispatch_table_mask);
-        code.lea(code.ABI_RETURN, code.ptr[code.ABI_PARAM2 + code.ABI_PARAM1]);
-        code.ret();
-        PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a64_fast_dispatch_table_lookup");
     }
 
     // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
@@ -4386,7 +4415,7 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
-        auto& entry = (*fast_dispatch_table_lookup)(location.Value());
+        auto& entry = *FastDispatchSlot(location.Value());
         if (conf.shared_translations) {
             _mm_store_si128(reinterpret_cast<__m128i*>(&entry), _mm_setzero_si128());
         } else {
