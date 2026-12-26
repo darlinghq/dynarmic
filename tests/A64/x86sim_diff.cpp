@@ -14,6 +14,8 @@
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
  *     --no-flags-ahead  every block ends with the guest's NZCV right (UserConfig::flags_look_ahead off)
  *     --side-exits N forward conditional branches taken leave the middle of a block, up to N per block
+ *     --check-halt   accesses look for a halt of the callbacks (UserConfig::check_halt_on_memory_access), as Darling's
+ *     --fold         and have their offsets in the host's address (UserConfig::fold_addresses_with_halt_check)
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -300,6 +302,7 @@ void Gen(u64 seed, size_t count, const char* path) {
 
 int Run(const char* path, int argc, char** argv) {
     size_t side_exits = 0;
+    bool check_halt = false, fold = false;
     bool flags_ahead = true;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     size_t interp = 0;
@@ -326,6 +329,10 @@ int Run(const char* path, int argc, char** argv) {
             flags_ahead = false;
         } else if (a == "--side-exits") {
             side_exits = std::strtoul(argv[++i], nullptr, 0);
+        } else if (a == "--check-halt") {
+            check_halt = true;
+        } else if (a == "--fold") {
+            fold = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -388,6 +395,8 @@ int Run(const char* path, int argc, char** argv) {
     conf.interpret_threshold = interp;
     conf.pinned_regs = pin;
     conf.max_side_exits = side_exits;
+    conf.check_halt_on_memory_access = check_halt;
+    conf.fold_addresses_with_halt_check = fold;
     conf.side_exits_forward_only = side_exits != 0;
     conf.flags_look_ahead = flags_ahead;
     conf.code_cache_size = 64 << 20;

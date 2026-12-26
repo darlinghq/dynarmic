@@ -164,7 +164,7 @@ void A64EmitX64::FindComputedAtUse(A64EmitContext& ctx) {
 void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
     ctx.folded_adds.clear();
     static const bool enabled = [] { const char* e = std::getenv("X86SIM_A64_FOLD"); return !e || std::atoi(e) != 0; }();
-    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || conf.check_halt_on_memory_access || conf.page_table) {
+    if (!enabled || !FastmemUnchecked(conf) || !exception_handler.SupportsFastmem() || ctx.checked_memory || (conf.check_halt_on_memory_access && !conf.fold_addresses_with_halt_check) || conf.page_table) {
         return;
     }
     ctx.folds_addresses = do_not_fastmem.empty();
