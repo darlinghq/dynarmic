@@ -46,6 +46,8 @@ public:
         /// waiting for the shared lock before emitting (translate_ns is wall time: a thread preempted while
         /// translating counts too)
         std::uint64_t translate_cpu_ns = 0, translate_lock_ns = 0;
+        /// Entries of the fast dispatch table in use: it grows with the blocks that are looked up
+        std::uint64_t fast_dispatch_entries = 0;
     };
     static SharedStats GetSharedStats(const SharedCode& shared);
     /// x86Sim (X86SIM_A64_BLOCKCOUNT=1): how often the translated blocks ran, as a histogram line (empty when off)

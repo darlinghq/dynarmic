@@ -187,6 +187,7 @@ Jit::SharedStats Jit::GetSharedStats(const SharedCode& shared) {
     SharedStats s = shared.stats;
     s.fastmem_faults = shared.emitter.FastmemFaults();
     s.checked_retranslations = shared.emitter.CheckedRetranslations();
+    s.fast_dispatch_entries = shared.emitter.FastDispatchEntries();
     return s;
 }
 
@@ -784,6 +785,10 @@ public:
     CodePtr GetCurrentBlock() {
         return GetBlock(GetCurrentLocation());
     }
+    // For the emitted dispatcher, which did not find the block in its table.
+    CodePtr GetBlockAfterMiss() {
+        return GetBlock(GetCurrentLocation(), true);
+    }
 
 private:
 
@@ -795,7 +800,7 @@ private:
         return GetBlock(A64::LocationDescriptor{GetCurrentLocation()}.SetSingleStepping(true));
     }
 
-    CodePtr GetBlock(IR::LocationDescriptor current_location) {
+    CodePtr GetBlock(IR::LocationDescriptor current_location, bool dispatcher_missed = false) {
         // Shared mode: hold the mutex only for map lookup and Emit. IR Translate/opts run unlocked so
         // other threads can still LookupBlock/Emit. A concurrent Invalidate is recorded (InvalidatedSince); if it
         // changed while we translated, discard the IR and retry (the map may already have a fresh block).
@@ -823,6 +828,13 @@ private:
             if (l0e->desc == current_location.Value()) {
                 if (count) {
                     Count(shared->stats.l0_hits);
+                }
+                // The dispatcher will miss it again, as long as another block has its entry: give it back now and then.
+                // Once found there, a block gets into the small table too, and two of them no longer compete.
+                if (dispatcher_missed && ++l0_misses_answered % kL0Refill == 0 && lock.try_lock()) {
+                    if (const CodePtr now = emitter.LookupEntrypoint(current_location)) {
+                        emitter.FastDispatchFill(current_location.Value(), now);
+                    }
                 }
                 return l0e->ep;
             }
@@ -1095,6 +1107,8 @@ private:
     static constexpr size_t kL0 = 256;
     std::array<L0Entry, kL0> l0{};
     u64 l0_gen = ~0ull;
+    static constexpr u32 kL0Refill = 16;
+    u32 l0_misses_answered = 0;
     const bool l0_on = !(std::getenv("X86SIM_A64_GETBLOCK_L0") && std::atoi(std::getenv("X86SIM_A64_GETBLOCK_L0")) == 0);
     L0Entry& L0Slot(u64 desc) { return l0[((desc >> 2) ^ (desc >> 11)) & (kL0 - 1)]; }
 
@@ -1191,7 +1205,7 @@ CodePtr Jit::SharedCode::LookupBlockThunk(void*) {
         RecordThunkPc(Jit::Impl::t_running->CurrentPC());
         RecordThunkPc(reinterpret_cast<u64>(__builtin_return_address(0)), g_thunk_ra);
     }
-    return Jit::Impl::t_running->GetCurrentBlock();
+    return Jit::Impl::t_running->GetBlockAfterMiss();
 }
 
 Jit::Jit(UserConfig conf)
