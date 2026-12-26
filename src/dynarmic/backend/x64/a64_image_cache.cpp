@@ -33,7 +33,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '3'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '4'};
 
 struct Header {
     char magic[8];
@@ -52,9 +52,32 @@ struct Header {
 
 struct FileBlock {
     u64 desc;
-    u32 off, size, guest_bytes, pad;
+    u32 off, size, guest_bytes;
+    u16 words_before, words_after;  // see EmitX64::BlockDescriptor
 };
 static_assert(sizeof(FileBlock) == 24);
+// The guest code [first, last) that the translation of the block at pc depends on: its own, and what was looked at for the
+// flags (UserConfig::flags_look_ahead), as one stretch.
+template<typename Block>
+std::pair<u64, u64> DependsOn(const Block& b, u64 pc) {
+    return {pc - std::min<u64>(pc, u64{b.words_before} * 4), pc + b.guest_bytes + u64{b.words_after} * 4};
+}
+
+template<typename Block>
+bool DependsOnFarCode(const Block& b) {
+    return u64{std::max(b.words_before, b.words_after)} * 4 > kFlagsAheadNear;
+}
+template<typename Block>
+std::vector<u32> FarBlocks(const std::vector<Block>& blocks) {
+    std::vector<u32> result;
+    for (size_t i = 0; i < blocks.size(); i++) {
+        if (DependsOnFarCode(blocks[i])) {
+            result.push_back(static_cast<u32>(i));
+        }
+    }
+    return result;
+}
+
 u64 RegionPC(const A64EmitX64::RegionBlock& b) {
     return A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
 }
@@ -183,6 +206,8 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     MixInto(h, code.GetConstantPoolTotalBytes());
     MixInto(h, fast_dispatch_table_size);
     MixInto(h, conf.fold_addresses_with_halt_check);  // not a layout, but another kind of code
+    // not a layout, but what the blocks assume of the code around them
+    MixInto(h, conf.flags_look_ahead ? 1 + conf.flags_undefined_across_calls + 2 * conf.check_unread_flags : 0);
     return h;
 }
 
@@ -193,6 +218,7 @@ void A64EmitX64::ClearImageCache() {
     cached_blocks.shrink_to_fit();
     cached_links.clear();
     cached_links.shrink_to_fit();
+    cached_far_blocks.clear();
     cached_max_guest_bytes = 0;
     cached_armed = 0;
     image_cache_growth = 0;
@@ -252,47 +278,46 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
     if (lo >= hi) {
         return;
     }
-    for (auto& r : loaded_regions) {
-        if (hi <= r.guest_lo || lo >= r.guest_hi) {
-            continue;
+    const auto drop = [&](const auto& b, u64 pc, auto& state) {
+        if (const auto [first, last] = DependsOn(b, pc); first >= hi || last <= lo) {
+            return;
         }
-        const u64 from = lo > r.max_guest_bytes ? lo - r.max_guest_bytes : 0;
-        const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, from, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
-        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
-            if (RegionPC(*b) + b->guest_bytes <= lo) {
-                continue;
-            }
-            u8& state = r.state[static_cast<size_t>(b - r.blocks)];
-            if (state == CachedBlock::Armed) {
-                __atomic_store_n(&state, CachedBlock::Dropped, __ATOMIC_RELAXED);
-                cached_armed--;
-            } else if (state == CachedBlock::Pending && !armed_only) {
-                state = CachedBlock::Dropped;
-            } else if (state == CachedBlock::Active && registered) {
-                state = CachedBlock::Dropped;
-                registered->insert(IR::LocationDescriptor{b->desc});
-            }
-        }
-    }
-    if (cached_blocks.empty()) {
-        return;
-    }
-    // A block [pc, pc + guest_bytes) overlaps [lo, hi) when pc < hi and pc + guest_bytes > lo.
-    const u64 from = lo > cached_max_guest_bytes ? lo - cached_max_guest_bytes : 0;
-    auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), from, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
-    for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (CachedPC(*it) + it->guest_bytes <= lo) {
-            continue;
-        }
-        if (it->state == CachedBlock::Armed) {
-            __atomic_store_n(&it->state, CachedBlock::Dropped, __ATOMIC_RELAXED);
+        if (state == CachedBlock::Armed) {
+            __atomic_store_n(&state, CachedBlock::Dropped, __ATOMIC_RELAXED);
             cached_armed--;
-        } else if (it->state == CachedBlock::Pending && !armed_only) {
-            it->state = CachedBlock::Dropped;
-        } else if (it->state == CachedBlock::Active && registered) {
-            it->state = CachedBlock::Dropped;
-            registered->insert(IR::LocationDescriptor{it->desc});
+        } else if (state == CachedBlock::Pending && !armed_only) {
+            state = CachedBlock::Dropped;
+        } else if (state == CachedBlock::Active && registered) {
+            state = CachedBlock::Dropped;
+            registered->insert(IR::LocationDescriptor{b.desc});
         }
+    };
+    // The PCs of the blocks that may depend on [lo, hi) when they look no farther than reach.
+    const auto window = [&](u64 max_guest_bytes, u64 reach) {
+        return std::pair{lo - std::min(lo, max_guest_bytes + reach), hi + std::min(~hi, reach)};
+    };
+    for (auto& r : loaded_regions) {
+        const auto [from, to] = window(r.max_guest_bytes, kFlagsAheadNear);
+        const auto [far_from, far_to] = window(r.max_guest_bytes, kFlagsAheadReach);
+        if (far_to <= r.guest_lo || far_from >= r.guest_hi) {
+            continue;
+        }
+        const RegionBlock* const end = r.blocks + r.n_blocks;
+        for (auto b = std::lower_bound(r.blocks, end, from, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; }); b != end && RegionPC(*b) < to; ++b) {
+            drop(*b, RegionPC(*b), r.state[static_cast<size_t>(b - r.blocks)]);
+        }
+        const u32* const far_end = r.far_blocks + r.n_far_blocks;
+        for (auto i = std::lower_bound(r.far_blocks, far_end, far_from, [&](u32 x, u64 pc) { return RegionPC(r.blocks[x]) < pc; }); i != far_end && RegionPC(r.blocks[*i]) < far_to; ++i) {
+            drop(r.blocks[*i], RegionPC(r.blocks[*i]), r.state[*i]);
+        }
+    }
+    const auto [from, to] = window(cached_max_guest_bytes, kFlagsAheadNear);
+    const auto [far_from, far_to] = window(cached_max_guest_bytes, kFlagsAheadReach);
+    for (auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), from, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; }); it != cached_blocks.end() && CachedPC(*it) < to; ++it) {
+        drop(*it, CachedPC(*it), it->state);
+    }
+    for (auto i = std::lower_bound(cached_far_blocks.begin(), cached_far_blocks.end(), far_from, [&](u32 x, u64 pc) { return CachedPC(cached_blocks[x]) < pc; }); i != cached_far_blocks.end() && CachedPC(cached_blocks[*i]) < far_to; ++i) {
+        drop(cached_blocks[*i], CachedPC(cached_blocks[*i]), cached_blocks[*i].state);
     }
 }
 
@@ -321,6 +346,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
     struct Candidate {
         u64 desc;
         u32 off, size, guest_bytes;
+        u16 words_before, words_after;
         bool keep;
     };
     std::vector<Candidate> cands;
@@ -352,13 +378,13 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
             if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc)) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.words_before, bd.words_after, true});
         }
         for (const auto& b : cached_blocks) {
             if ((b.state == CachedBlock::Pending || b.state == CachedBlock::Armed) && in_ranges(CachedPC(b)) && !InImageRegion(b.desc) &&
                 b.ep >= begin_u && b.ep + b.size <= begin_u + code_size &&
                 !block_descriptors.count(IR::LocationDescriptor{b.desc})) {
-                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, true});
+                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, b.words_before, b.words_after, true});
             }
         }
         if (cands.empty()) {
@@ -530,7 +556,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         std::vector<FileBlock> blocks;
         for (const auto& c : cands) {
             if (c.keep) {
-                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, c.words_before, c.words_after});
             }
         }
         // In the order the loader keeps them, so that it need not sort them.
@@ -821,7 +847,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
 
     cached_blocks.reserve(blocks.size());
     for (const auto& b : blocks) {
-        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, CachedBlock::Pending});
+        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, b.words_before, b.words_after, CachedBlock::Pending});
     }
     const auto by_pc = [](const CachedBlock& a, const CachedBlock& b) { return CachedPC(a) < CachedPC(b); };
     if (!std::is_sorted(cached_blocks.begin(), cached_blocks.end(), by_pc)) {
@@ -835,6 +861,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
     if (!std::is_sorted(cached_links.begin(), cached_links.end(), by_site)) {
         std::sort(cached_links.begin(), cached_links.end(), by_site);
     }
+    cached_far_blocks = FarBlocks(cached_blocks);
     cached_max_guest_bytes = max_guest;
     image_cache_growth = 0;
     image_cache_end = begin_u + hdr.code_size;
@@ -847,6 +874,14 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
     if (lo >= hi) {
         return 0;
     }
+    // Whether [lo, hi) has all code that the block depends on: nothing to look up when it is far enough from both ends.
+    const auto holds_all_code_of = [&](const auto& b, u64 pc, u64 max_guest_bytes) {
+        if (pc - lo >= kFlagsAheadReach && hi - pc >= max_guest_bytes + kFlagsAheadReach) {
+            return true;
+        }
+        const auto [first, last] = DependsOn(b, pc);
+        return first >= lo && last <= hi;
+    };
     // The blocks are only armed here: each one is registered when it is first looked up (ActivateCachedBlock), so a
     // process pays only for the blocks it runs.
     size_t armed = 0;
@@ -857,7 +892,7 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
         const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, lo, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
         for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
             u8& state = r.state[static_cast<size_t>(b - r.blocks)];
-            if (state == CachedBlock::Pending && RegionPC(*b) + b->guest_bytes <= hi) {
+            if (state == CachedBlock::Pending && holds_all_code_of(*b, RegionPC(*b), r.max_guest_bytes)) {
                 __atomic_store_n(&state, CachedBlock::Armed, __ATOMIC_RELAXED);
                 armed++;
             }
@@ -865,7 +900,7 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
     }
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), lo, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
     for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
-        if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi) {
+        if (it->state == CachedBlock::Pending && holds_all_code_of(*it, CachedPC(*it), cached_max_guest_bytes)) {
             __atomic_store_n(&it->state, CachedBlock::Armed, __ATOMIC_RELAXED);
             armed++;
         }
@@ -910,7 +945,7 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
     Patch(location, ep);
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes, it->words_before, it->words_after}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -953,7 +988,7 @@ CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc)
     Patch(location, ep);
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes, b->words_before, b->words_after}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -999,7 +1034,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '4'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '5'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1017,8 +1052,8 @@ struct RegionHeader {
     u64 pool_used;
     u64 guest_lo, guest_hi;
     u64 max_guest_bytes;
-    // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts.
-    u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts;
+    // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts, far blocks.
+    u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts, n_far_blocks;
     u64 header_hash;
 };
 
@@ -1123,6 +1158,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         struct Candidate {
             u64 desc;
             u32 off, size, guest_bytes;
+            u16 words_before, words_after;
             bool keep;
         };
         std::vector<Candidate> cands;
@@ -1131,7 +1167,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             if (!bd.persistable || ep < lo_u || ep + bd.size > lo_u + size) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.words_before, bd.words_after, true});
         }
         if (cands.empty()) {
             return 0;
@@ -1232,7 +1268,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         for (const auto& c : cands) {
             if (c.keep) {
                 std::memcpy(slab.data() + c.off, lo + c.off, c.size);
-                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, c.words_before, c.words_after});
                 const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{c.desc}}.PC();
                 guest_lo = std::min(guest_lo, pc);
                 guest_hi = std::max(guest_hi, pc + c.guest_bytes);
@@ -1296,6 +1332,8 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         put(fms.data(), fms.size() * sizeof(FastmemTable::StaticEntry));
         put(markers.data(), markers.size() * sizeof(LoadedMarker));
         put(restarts.data(), restarts.size() * sizeof(LoadedRestart));
+        const auto far_blocks = FarBlocks(blocks);
+        put(far_blocks.data(), far_blocks.size() * sizeof(u32));
         put(code.GetConstantPoolData() + image_region_pool_off, pool_used);
 
         std::memcpy(hdr.magic, kRegionMagic, 8);
@@ -1319,6 +1357,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         hdr.n_fastmem = fms.size();
         hdr.n_markers = markers.size();
         hdr.n_restarts = restarts.size();
+        hdr.n_far_blocks = far_blocks.size();
     }
     hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash));
     tables.resize(static_cast<size_t>(hdr.code_file_off - sizeof hdr), 0);
@@ -1348,12 +1387,12 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     // The tables' sizes, each count bounded first so that the sum cannot wrap.
     constexpr u64 kMaxCount = u64{1} << 32;
     if (hdr.n_blocks == 0 || hdr.n_blocks > kMaxCount || hdr.n_links > kMaxCount || hdr.n_fm_classes > FastmemTable::kLoadedResume ||
-        hdr.n_fastmem > kMaxCount || hdr.n_markers > kMaxCount || hdr.n_restarts > kMaxCount || hdr.pool_used > kMaxCount) {
+        hdr.n_fastmem > kMaxCount || hdr.n_markers > kMaxCount || hdr.n_restarts > kMaxCount || hdr.n_far_blocks > hdr.n_blocks || hdr.pool_used > kMaxCount) {
         return 0;
     }
     const u64 tables_size = hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink) + hdr.n_fm_classes * sizeof(FmClass) +
                             hdr.n_fastmem * sizeof(FastmemTable::StaticEntry) + hdr.n_markers * sizeof(LoadedMarker) +
-                            hdr.n_restarts * sizeof(LoadedRestart);
+                            hdr.n_restarts * sizeof(LoadedRestart) + hdr.n_far_blocks * sizeof(u32);
     if (hdr.code_file_off % kPage != 0 || hdr.code_file_off < sizeof hdr + tables_size + hdr.pool_used ||
         hdr.code_size == 0 || hdr.code_size > 0xFFFFFFFFu || hdr.code_file_off > file_size || hdr.code_size != file_size - hdr.code_file_off ||
         hdr.guest_lo >= hdr.guest_hi || hdr.max_guest_bytes == 0 || hdr.max_guest_bytes > 0xFFFFFFFFu) {
@@ -1446,6 +1485,9 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     t += hdr.n_markers * sizeof(LoadedMarker);
     region.restarts = reinterpret_cast<const LoadedRestart*>(t);
     region.n_restarts = static_cast<size_t>(hdr.n_restarts);
+    t += hdr.n_restarts * sizeof(LoadedRestart);
+    region.far_blocks = reinterpret_cast<const u32*>(t);
+    region.n_far_blocks = static_cast<size_t>(hdr.n_far_blocks);
     region.state.assign(region.n_blocks, CachedBlock::Pending);
     region.tables = tables;
     region.tables_size = map_size;

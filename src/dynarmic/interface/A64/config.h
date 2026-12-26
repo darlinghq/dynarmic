@@ -408,12 +408,18 @@ struct UserConfig {
     /// standard), so a compare before one need not store it. With shared_translations.
     bool flags_undefined_across_calls = true;
 
-    /// Whether a compare may leave the guest's NZCV as it was when the guest code after the block (as far as it is looked at)
-    /// does not read it. Off: NZCV is right at the end of every block, and nothing is assumed about how code uses it: a block
-    /// only leaves out what it overwrites itself. With shared_translations.
-    /// On: MemoryReadCode is also called while the lock of the shared translations is held, so it must not wait for a thread
-    /// that invalidates translations.
+    /// A compare need not store NZCV when all guest code that can follow the block writes the flags before it reads them.
+    /// The rule: only NZCV may be stale in the state seen at a fault, a halt or a signal, and only where the guest can't read
+    /// it before writing it again; all other state, and NZCV anywhere else, is right.
+    ///
+    /// Without flags_undefined_across_calls nothing is assumed about how code uses the flags: a return to a caller, an
+    /// indirect branch or call, a system call and code that can't be read all count as reading them.
+    /// MemoryReadCode is called for the code that is looked at, not with the lock of the shared translations held. A change of
+    /// that code (InvalidateCacheRange) drops the block like a change of its own code; saved blocks are only used while the code
+    /// is mapped (ActivateCachedRange). Off: a block only leaves out what it overwrites itself. With shared_translations.
     bool flags_look_ahead = true;
+    /// For tests: where a compare leaves NZCV out, the flags get a value that an instruction reading them stops at (ud2).
+    bool check_unread_flags = false;
 
     /// x86Sim: guest code, [first, second), that was checked for functions that branch on a compare and return its flags to a
     /// caller that reads them: it has none. There a compare before such a ret need not store NZCV either. Other code may have
