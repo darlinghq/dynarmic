@@ -290,6 +290,18 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
     return fastmem_location;
 }
 
+// Loads a scalar into the lowest element of an XMM register and clears the rest of it.
+template<std::size_t bitsize>
+const void* EmitReadScalarMov(BlockOfCode& code, const Xbyak::Xmm& value, const Xbyak::RegExp& addr) {
+    const void* fastmem_location = code.getCurr();
+    if constexpr (bitsize == 32) {
+        code.movss(value, dword[addr]);
+    } else {
+        code.movsd(value, qword[addr]);
+    }
+    return fastmem_location;
+}
+
 template<std::size_t bitsize>
 const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx, bool ordered) {
     if (ordered) {

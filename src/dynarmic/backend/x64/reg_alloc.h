@@ -118,6 +118,7 @@ public:
     ArgumentInfo GetArgumentInfo(IR::Inst* inst, std::optional<size_t> without = {});
     void RegisterPseudoOperation(IR::Inst* inst);
     bool IsValueLive(IR::Inst* inst) const;
+    bool IsInXmm(const IR::Inst* inst) const;
 
     Xbyak::Reg64 UseGpr(Argument& arg);
     Xbyak::Xmm UseXmm(Argument& arg);
