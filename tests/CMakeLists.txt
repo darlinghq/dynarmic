@@ -85,6 +85,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
 
     target_architecture_specific_sources(dynarmic_tests "x86_64"
         x64_cpu_info.cpp
+        x64/run_counts.cpp
     )
 
     if (NOT MSVC AND NOT DYNARMIC_MULTIARCH_BUILD)
