@@ -46,7 +46,10 @@ public:
     Memory() {
         const int fd = memfd_create("dynarmic-test", 0);
         REQUIRE(ftruncate(fd, kSize) == 0);
-        guest = static_cast<u8*>(mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        // with a page on both sides that no access gets to: what is mapped there otherwise is not the test's
+        reserved = static_cast<u8*>(mmap(nullptr, kSize + 2 * kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        REQUIRE(reserved != MAP_FAILED);
+        guest = static_cast<u8*>(mmap(reserved + kPageSize, kSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0));
         all = static_cast<u8*>(mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
         close(fd);
         REQUIRE((guest != MAP_FAILED && all != MAP_FAILED));
@@ -56,7 +59,7 @@ public:
         }
     }
     ~Memory() {
-        munmap(guest, kSize);
+        munmap(reserved, kSize + 2 * kPageSize);
         munmap(all, kSize);
     }
     Memory(const Memory&) = delete;
@@ -79,6 +82,7 @@ public:
     const u8* Data() const { return all; }
 
 private:
+    u8* reserved;
     u8* guest;
     u8* all;
 };
