@@ -13,6 +13,7 @@
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
  *     --no-flags-ahead  every block ends with the guest's NZCV right (UserConfig::flags_look_ahead off)
+ *     --check-flags  stop at an instruction that reads flags which a compare left out (UserConfig::check_unread_flags)
  *     --side-exits N forward conditional branches taken leave the middle of a block, up to N per block
  *     --check-halt   accesses look for a halt of the callbacks (UserConfig::check_halt_on_memory_access), as Darling's
  *     --fold         and have their offsets in the host's address (UserConfig::fold_addresses_with_halt_check)
@@ -303,6 +304,7 @@ void Gen(u64 seed, size_t count, const char* path) {
 int Run(const char* path, int argc, char** argv) {
     size_t side_exits = 0;
     bool check_halt = false, fold = false;
+    bool check_flags = false;
     bool flags_ahead = true;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     size_t interp = 0;
@@ -333,6 +335,8 @@ int Run(const char* path, int argc, char** argv) {
             check_halt = true;
         } else if (a == "--fold") {
             fold = true;
+        } else if (a == "--check-flags") {
+            check_flags = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -399,6 +403,7 @@ int Run(const char* path, int argc, char** argv) {
     conf.fold_addresses_with_halt_check = fold;
     conf.side_exits_forward_only = side_exits != 0;
     conf.flags_look_ahead = flags_ahead;
+    conf.check_unread_flags = check_flags;
     conf.code_cache_size = 64 << 20;
     conf.shared_translations = shared;
     conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts

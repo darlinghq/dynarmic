@@ -161,7 +161,8 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
 
 // x86Sim: host_flags: the host flags are the guest NZCV (EmitX64::host_flags_hold_nzcv, Perf 21 layout: C not
 // inverted) and cover the condition: CMP + CSEL / CSET / CSINC branch-free without reloading the stored NZCV.
-static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, std::optional<Xbyak::Reg32> nzcv_pinned, int host_cc) {
+template<typename LoadNZCV>
+static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize, const LoadNZCV& load_nzcv, int host_cc) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (host_cc >= 0) {
         // equal after a ucomis (e and np): else if ne or p
@@ -182,11 +183,7 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(args[2]).changeBit(bitsize);
 
-    if (nzcv_pinned) {
-        code.mov(nzcv, *nzcv_pinned);
-    } else {
-        code.mov(nzcv, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
-    }
+    load_nzcv(nzcv);
 
     code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
 
@@ -245,15 +242,15 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
 }
 
 void EmitX64::EmitConditionalSelect32(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
+    EmitConditionalSelect(code, ctx, inst, 32, [this](const Xbyak::Reg32& to) { LoadNZCV(to); }, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
 }
 
 void EmitX64::EmitConditionalSelect64(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 64, nzcv_pinned, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
+    EmitConditionalSelect(code, ctx, inst, 64, [this](const Xbyak::Reg32& to) { LoadNZCV(to); }, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
 }
 
 void EmitX64::EmitConditionalSelectNZCV(EmitContext& ctx, IR::Inst* inst) {
-    EmitConditionalSelect(code, ctx, inst, 32, nzcv_pinned, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
+    EmitConditionalSelect(code, ctx, inst, 32, [this](const Xbyak::Reg32& to) { LoadNZCV(to); }, host_flags_hold_nzcv ? HostCC(inst->GetArg(0).GetCond(), host_flags_kind) : -1);
 }
 
 static void EmitExtractRegister(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit_size) {

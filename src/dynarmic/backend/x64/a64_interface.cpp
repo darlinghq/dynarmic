@@ -997,6 +997,7 @@ private:
             Optimization::VerificationPass(ir_block);
 #endif
             const size_t guest_instructions = ir_block.CycleCount();
+            const FlagsAhead flags_ahead = LookAheadForFlags(ir_block, conf);
 
             u64 lock_ns = 0;
             if (conf.shared_translations) {
@@ -1010,7 +1011,8 @@ private:
                     lock.lock();
                 }
                 if (shared->invalidate_gen != gen_at_miss ||
-                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
+                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1) ||
+                    std::any_of(flags_ahead.looked_at.begin(), flags_ahead.looked_at.end(), [&](const auto& r) { return shared->InvalidatedSince(invalidations_at_miss, r.first, r.second - 1); })) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
@@ -1045,7 +1047,7 @@ private:
 
             const auto start_code = block_of_code.getCurr<const u8*>();
             // Emit may re-enter GetBlock via LookupBlock (block linking); recursive_mutex allows that.
-            const CodePtr entrypoint = emitter.Emit(ir_block).entrypoint;
+            const CodePtr entrypoint = emitter.Emit(ir_block, flags_ahead).entrypoint;
             timespec t1;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             shared->stats.blocks++;
