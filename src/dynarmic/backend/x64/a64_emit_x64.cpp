@@ -3351,6 +3351,10 @@ void A64EmitX64::EmitA64CallSupervisor(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[0].IsImmediate());
     const u32 imm = args[0].GetImmediateU32();
+    if (conf.fence_before_acquire_loads) {  // the callback has no loads that wait for the stores-release
+        code.lock();
+        code.or_(dword[rsp], 0);
+    }
     // x86Sim Perf 8: a virtual call (see UserConfig::persist_svc_lo) keeps the block persistable
     if (const u64 pc = ctx.Location().PC(); conf.persist_svc_hi && pc >= conf.persist_svc_lo && pc < conf.persist_svc_hi) {
         struct MemberFunctionPointer {

@@ -12,6 +12,15 @@
 
 namespace {
 using Vector = std::array<u64, 2>;
+
+/// UserConfig::fence_before_acquire_loads. 128-bit ordered accesses are locked instructions, with it and without it.
+template<typename Config>
+bool FenceBeforeAcquire(const Config& conf, size_t bitsize) {
+    if constexpr (requires { conf.fence_before_acquire_loads; }) {
+        return conf.fence_before_acquire_loads && bitsize != 128;
+    }
+    return false;
+}
 }
 
 std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
@@ -107,22 +116,28 @@ template<std::size_t bitsize, auto callback>
 void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const bool indexed = ctx.ComputedAtUse(inst->GetArg(1));
     auto args = ctx.reg_alloc.GetArgumentInfo(inst, indexed ? std::optional<size_t>{1} : std::nullopt);
-    const bool ordered = IsOrdered(args[2].GetImmediateAccType());
+    const IR::AccType acc_type = args[2].GetImmediateAccType();
+    const bool ordered = IsOrdered(acc_type);
+    const bool fence_before = FenceBeforeAcquire(conf, bitsize) && ordered && acc_type != IR::AccType::ORDEREDPC;
+    const bool access_is_ordered = ordered && !FenceBeforeAcquire(conf, bitsize);
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
     if (!conf.page_table && !fastmem_marker) {
         // Neither fastmem nor page table: Use callbacks
         if constexpr (bitsize == 128) {
             ctx.reg_alloc.HostCall(nullptr, {}, args[1]);
-            if (ordered) {
+            if (access_is_ordered) {
                 code.mfence();
             }
             code.CallFunction(memory_read_128);
             ctx.reg_alloc.DefineValue(inst, xmm1);
         } else {
             ctx.reg_alloc.HostCall(inst, {}, args[1]);
-            if (ordered) {
+            if (access_is_ordered) {
                 code.mfence();
+            } else if (fence_before) {
+                code.lock();
+                code.or_(dword[rsp], 0);
             }
             Devirtualize<callback>(conf.callbacks).EmitCall(code);
             code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
@@ -151,7 +166,12 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
     const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : scalar_to_xmm ? ctx.reg_alloc.ScratchGpr().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
     const Xbyak::Xmm scalar_result = scalar_to_xmm ? ctx.reg_alloc.ScratchXmm() : Xbyak::Xmm{};
 
-    const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+    const auto wrapped_fn = read_fallbacks[std::make_tuple(access_is_ordered, bitsize, vaddr.getIdx(), value_idx)];
+
+    if (fence_before) {
+        code.lock();
+        code.or_(dword[rsp], 0);
+    }
 
     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
     bool end_bound = false;
@@ -163,7 +183,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
         const Xbyak::RegExp address = sum ? sum->address : src_ptr + disp;
-        const auto location = scalar_to_xmm ? EmitReadScalarMov<bitsize>(code, scalar_result, address) : EmitReadMemoryMov<bitsize>(code, value_idx, address, ordered);
+        const auto location = scalar_to_xmm ? EmitReadScalarMov<bitsize>(code, scalar_result, address) : EmitReadMemoryMov<bitsize>(code, value_idx, address, access_is_ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access && !scalar_to_xmm) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
@@ -200,7 +220,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use page table
         ASSERT(conf.page_table);
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
-        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, access_is_ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
@@ -228,6 +248,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
     const bool indexed = ctx.ComputedAtUse(inst->GetArg(1));
     auto args = ctx.reg_alloc.GetArgumentInfo(inst, indexed ? std::optional<size_t>{1} : std::nullopt);
     const bool ordered = IsOrdered(args[3].GetImmediateAccType());
+    const bool access_is_ordered = ordered && !FenceBeforeAcquire(conf, bitsize);
     const auto fastmem_marker = ShouldFastmem(ctx, inst);
 
     if (!conf.page_table && !fastmem_marker) {
@@ -242,7 +263,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.HostCall(nullptr, {}, args[1], args[2]);
             Devirtualize<callback>(conf.callbacks).EmitCall(code);
         }
-        if (ordered) {
+        if (access_is_ordered) {
             code.mfence();
         }
         EmitCheckMemoryAbort(ctx, inst);
@@ -273,7 +294,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         sum.reset();
     }
 
-    const auto wrapped_fn = write_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+    const auto wrapped_fn = write_fallbacks[std::make_tuple(access_is_ordered, bitsize, vaddr.getIdx(), value_idx)];
 
     SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
     bool end_bound = false;
@@ -284,7 +305,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
         ASSERT((disp == 0 && !sum) || (!require_abort_handling && !ordered));
 
-        const auto location = EmitWriteMemoryMov<bitsize>(code, sum ? sum->address : dest_ptr + disp, value_idx, ordered);
+        const auto location = EmitWriteMemoryMov<bitsize>(code, sum ? sum->address : dest_ptr + disp, value_idx, access_is_ordered);
 
         if (!require_abort_handling && !conf.check_halt_on_memory_access) {
             // x86Sim RAM 3: no inline check, so no out-of-line stub: a fault calls the fallback and returns here.
@@ -318,7 +339,7 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use page table
         ASSERT(conf.page_table);
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
-        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, access_is_ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
             code.L(*abort);
@@ -455,6 +476,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     constexpr bool ordered = true;
+    const bool fence_before = FenceBeforeAcquire(conf, bitsize) && IsOrdered(args[2].GetImmediateAccType());
 
     if constexpr (ordered && bitsize == 128) {
         // Required for atomic 128-bit loads/stores
@@ -470,6 +492,11 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
     const Xbyak::Reg64 tmp2 = ctx.reg_alloc.ScratchGpr();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
+
+    if (fence_before) {  // the monitor's lock would do, but there may be none
+        code.lock();
+        code.or_(dword[rsp], 0);
+    }
 
     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
 

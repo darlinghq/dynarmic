@@ -16,6 +16,7 @@ enum class AccType {
     ORDERED,
     ORDEREDRW,
     LIMITEDORDERED,
+    ORDEREDPC,  // LDAPR: need not stay behind an earlier store-release
     UNPRIV,
     IFETCH,
     PTW,

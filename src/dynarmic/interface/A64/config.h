@@ -345,6 +345,14 @@ struct UserConfig {
     /// always done. Part of the key of saved translations.
     bool fold_addresses_with_halt_check = false;
 
+    /// Where the barrier is that keeps a load-acquire (LDAR, LDAXR, LDLAR) behind an earlier store-release: that is the only
+    /// order they need and x86-64 doesn't keep by itself. Off: in the store. On: before the load, so stores-release (STLR,
+    /// STLUR) are plain stores. LDAPR and LDAPUR need no barrier in either case. Good for code that uses more stores-release
+    /// than LDAR, as compilers make when they may use LDAPR.
+    /// All code that a guest thread runs must have the barrier in the same place, so it is part of the key of saved
+    /// translations. Processes that share memory need not agree. Host code called by svc runs behind a barrier.
+    bool fence_before_acquire_loads = false;
+
     /// This option allows you to disable cycle counting. If this is set to false,
     /// AddTicks and GetTicksRemaining are never called, and no cycle counting is done.
     bool enable_cycle_counting = true;

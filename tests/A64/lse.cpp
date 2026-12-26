@@ -23,7 +23,8 @@ struct Result {
 };
 
 // Runs `insn` once with the given registers and 32 bytes of memory at kData. fastmem selects the inline path.
-Result Run(bool fastmem, u32 insn, const std::array<u64, 31>& regs, const std::array<u8, 32>& mem) {
+Result Run(bool fastmem, u32 insn, const std::array<u64, 31>& regs, const std::array<u8, 32>& mem,
+           bool fence_before = false) {
     Result r{};
     if (fastmem) {
         alignas(4096) static char backing[0x2000];
@@ -33,6 +34,7 @@ Result Run(bool fastmem, u32 insn, const std::array<u64, 31>& regs, const std::a
         config.fastmem_pointer = reinterpret_cast<uintptr_t>(backing);
         config.fastmem_address_space_bits = 64;
         config.recompile_on_fastmem_failure = false;
+        config.fence_before_acquire_loads = fence_before;
         A64::Jit jit{config};
         env.write<u32>(0, insn);
         env.write<u32>(4, 0x14000000);  // B .
@@ -46,7 +48,9 @@ Result Run(bool fastmem, u32 insn, const std::array<u64, 31>& regs, const std::a
         REQUIRE(jit.GetPC() == 4);
     } else {
         A64TestEnv env;
-        A64::Jit jit{A64::UserConfig{&env}};
+        A64::UserConfig config{&env};
+        config.fence_before_acquire_loads = fence_before;
+        A64::Jit jit{config};
         env.code_mem.emplace_back(insn);
         env.code_mem.emplace_back(0x14000000);
         for (size_t i = 0; i < mem.size(); i++) env.MemoryWrite8(kData + i, mem[i]);
@@ -228,46 +232,50 @@ TEST_CASE("A64: CASP", "[a64][lse]") {
 }
 
 TEST_CASE("A64: LDAPR", "[a64][rcpc]") {
-    for (bool fastmem : {true, false}) {
-        for (u32 size = 0; size < 4; size++) {
-            const u64 v = 0xf1e2d3c4b5a69788ULL;
-            std::array<u64, 31> regs{};
-            std::array<u8, 32> mem{};
-            std::memcpy(mem.data(), &v, 8);
-            regs[1] = kData;
-            regs[3] = ~u64(0);
-            const Result r = Run(fastmem, (size << 30) | 0x38BFC000u | (1 << 5) | 3, regs, mem);
-            CHECK(r.x[3] == (v & Mask(size)));
+    for (bool fence_before : {false, true}) {
+        for (bool fastmem : {true, false}) {
+            for (u32 size = 0; size < 4; size++) {
+                const u64 v = 0xf1e2d3c4b5a69788ULL;
+                std::array<u64, 31> regs{};
+                std::array<u8, 32> mem{};
+                std::memcpy(mem.data(), &v, 8);
+                regs[1] = kData;
+                regs[3] = ~u64(0);
+                const Result r = Run(fastmem, (size << 30) | 0x38BFC000u | (1 << 5) | 3, regs, mem, fence_before);
+                CHECK(r.x[3] == (v & Mask(size)));
+            }
         }
     }
 }
 
 TEST_CASE("A64: LDAPUR, LDAPURS*, STLUR", "[a64][rcpc2]") {
     const u64 v = 0xf1e2d3c4b5a69788ULL;
-    for (bool fastmem : {true, false}) {
-        for (u32 size = 0; size < 4; size++) {
-            for (u32 opc = 0; opc < 4; opc++) {
-                if ((size == 3 && opc >= 2) || (size == 2 && opc == 3)) continue;
-                std::array<u64, 31> regs{};
-                std::array<u8, 32> mem{};
-                std::memcpy(mem.data() + 8, &v, 8);
-                regs[1] = kData + 16;               // imm9 = -8
-                regs[3] = 0x0102030405060708ULL;
-                const u32 imm9 = (-8) & 0x1ff;
-                const u32 insn = (size << 30) | (0b011001u << 24) | (opc << 22) | (imm9 << 12) | (1 << 5) | 3;
-                INFO("size=" << size << " opc=" << opc << " fastmem=" << fastmem);
-                const Result r = Run(fastmem, insn, regs, mem);
-                u64 now;
-                std::memcpy(&now, r.mem.data() + 8, 8);
-                if (opc == 0) {
-                    CHECK(now == ((v & ~Mask(size)) | (regs[3] & Mask(size))));
-                    CHECK(r.x[3] == regs[3]);
-                } else if (opc == 1) {
-                    CHECK(r.x[3] == (v & Mask(size)));
-                } else if (opc == 2) {
-                    CHECK(r.x[3] == static_cast<u64>(Sext(v, size)));
-                } else {
-                    CHECK(r.x[3] == (static_cast<u64>(Sext(v, size)) & 0xffffffff));
+    for (bool fence_before : {false, true}) {
+        for (bool fastmem : {true, false}) {
+            for (u32 size = 0; size < 4; size++) {
+                for (u32 opc = 0; opc < 4; opc++) {
+                    if ((size == 3 && opc >= 2) || (size == 2 && opc == 3)) continue;
+                    std::array<u64, 31> regs{};
+                    std::array<u8, 32> mem{};
+                    std::memcpy(mem.data() + 8, &v, 8);
+                    regs[1] = kData + 16;               // imm9 = -8
+                    regs[3] = 0x0102030405060708ULL;
+                    const u32 imm9 = (-8) & 0x1ff;
+                    const u32 insn = (size << 30) | (0b011001u << 24) | (opc << 22) | (imm9 << 12) | (1 << 5) | 3;
+                    INFO("size=" << size << " opc=" << opc << " fastmem=" << fastmem << " split=" << fence_before);
+                    const Result r = Run(fastmem, insn, regs, mem, fence_before);
+                    u64 now;
+                    std::memcpy(&now, r.mem.data() + 8, 8);
+                    if (opc == 0) {
+                        CHECK(now == ((v & ~Mask(size)) | (regs[3] & Mask(size))));
+                        CHECK(r.x[3] == regs[3]);
+                    } else if (opc == 1) {
+                        CHECK(r.x[3] == (v & Mask(size)));
+                    } else if (opc == 2) {
+                        CHECK(r.x[3] == static_cast<u64>(Sext(v, size)));
+                    } else {
+                        CHECK(r.x[3] == (static_cast<u64>(Sext(v, size)) & 0xffffffff));
+                    }
                 }
             }
         }
