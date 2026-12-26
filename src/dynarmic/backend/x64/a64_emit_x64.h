@@ -230,22 +230,30 @@ protected:
     // Before it a small table that the code of indirect jumps reads itself (EmitNearDispatchProbe): what cost most in an
     // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC and its
     // code, written and read as one aligned 16-byte access. The index has bits from 21 on mixed in: libraries that start at
-    // round addresses have their code at the same low bits. 512 KB if every page of it is used.
+    // round addresses have their code at the same low bits.
+    // It is 512 KB, of which a process uses 128 KB until it has looked up many blocks: it grows with the large one. The mask of
+    // the index is in the word before the table. A thread may still use an old mask, so an entry can be in the place that any
+    // mask since the start gives it; it has the whole PC, so none is found by mistake.
     struct alignas(16) NearEntry {
         u64 pc;
         u64 code;
     };
     static constexpr size_t kNearEntries = 32768;
-    static constexpr size_t NearIndex(u64 pc) { return ((pc ^ (pc >> 21)) >> 2) & (kNearEntries - 1); }
+    static constexpr size_t kFirstNearEntries = 8192;
+    static constexpr size_t kNearMaskBytes = 4096;  // the page before the table
+    static constexpr size_t NearIndex(u64 pc, size_t entries) { return ((pc ^ (pc >> 21)) >> 2) & (entries - 1); }
     struct FastDispatchStorage {
         explicit FastDispatchStorage(BlockOfCode& code);
         ~FastDispatchStorage();
         FastDispatchEntry* data() const { return reinterpret_cast<FastDispatchEntry*>(near + kNearEntries); }
-        size_t Bytes() const { return kNearEntries * sizeof(NearEntry) + size * sizeof(FastDispatchEntry); }
+        size_t Bytes() const { return kNearMaskBytes + kNearEntries * sizeof(NearEntry) + size * sizeof(FastDispatchEntry); }
+        u32* NearMask() const { return reinterpret_cast<u32*>(near) - 1; }  // in units of a quarter entry
         size_t size;
         NearEntry* near;
         bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
+    size_t near_entries = kNearEntries;  // in use. Under the lock
+    void SetNearEntries(size_t entries);
     // Stores an empty entry, a new one each time (GenTerminalHandlers). Under the lock
     void EmptyNearEntry(size_t index);
     u64 near_empty = 0;
