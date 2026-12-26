@@ -18,11 +18,10 @@
 #include <utility>
 #include <vector>
 
-#include <boost/container/flat_map.hpp>
-
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/fallback_table.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
 #include "dynarmic/backend/x64/recompile_marker_table.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
@@ -67,6 +66,8 @@ struct A64EmitContext final : public EmitContext {
 };
 
 class A64EmitX64 final : public EmitX64 {
+    friend struct FallbackThunkTest;
+
 public:
     A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface);
     ~A64EmitX64() override;
@@ -285,12 +286,9 @@ protected:
     void (*memory_exclusive_write_128)();
     void GenMemory128Accessors();
 
-    // x86Sim Load 1: flat (sorted vector) maps: ~2K fallbacks each, built once per process and only looked up; as
-    // std::map they were ~390 KB of 64-byte nodes in every process's heap (same keys, same sorted iteration order).
-    using FallbackMap = boost::container::flat_map<std::tuple<bool, size_t, int, int>, void (*)()>;
-    FallbackMap read_fallbacks;
-    FallbackMap write_fallbacks;
-    FallbackMap exclusive_write_fallbacks;
+    FallbackTable read_fallbacks;
+    FallbackTable write_fallbacks;
+    FallbackTable exclusive_write_fallbacks;
     void GenFastmemFallbacks();
 
     const void* terminal_handler_pop_rsb_hint;

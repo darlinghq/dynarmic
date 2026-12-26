@@ -303,6 +303,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         backend/x64/emit_x64_vector_saturation.cpp
         backend/x64/exclusive_monitor.cpp
         backend/x64/exclusive_monitor_friend.h
+        backend/x64/fallback_table.h
         backend/x64/host_feature.h
         backend/x64/hostloc.cpp
         backend/x64/hostloc.h
