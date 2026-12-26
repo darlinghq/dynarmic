@@ -58,5 +58,6 @@ inline constexpr char kMetaBlocks[] = "a64:meta:blocks";
 inline constexpr char kMetaLinks[] = "a64:meta:links";
 inline constexpr char kMetaFastmem[] = "a64:meta:fastmem";
 inline constexpr char kMetaRelocs[] = "a64:meta:relocs";
+inline constexpr char kMetaMarkers[] = "a64:meta:markers";
 inline constexpr char kMetaRanges[] = "a64:meta:ranges";
 }  // namespace Dynarmic
