@@ -151,6 +151,10 @@ public:
     std::uint8_t GetLocationHint() const { return location_hint; }
     void SetLocationHint(std::uint8_t hint) const { location_hint = hint; }
 
+    // x64 backend: the bits above this scalar's width are zero whenever it is in an XMM register.
+    bool IsUpperZero() const { return upper_zero; }
+    void SetUpperZero(bool zero = true) const { upper_zero = zero; }
+
 private:
     void Use(const Value& value);
     void UndoUse(const Value& value);
@@ -159,6 +163,7 @@ private:
     unsigned use_count = 0;
     unsigned name = 0;
     mutable std::uint8_t location_hint = 0xff;  // in the padding before args
+    mutable bool upper_zero = false;            // as above
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.
