@@ -78,7 +78,7 @@ bool TranslatorVisitor::CASP(bool sz, bool, Reg Rs, bool, Reg Rn, Reg Rt) {
 bool TranslatorVisitor::LDAPR(Imm<2> sz, Reg Rn, Reg Rt) {
     const size_t size = sz.ZeroExtend<size_t>();
     const size_t regsize = size == 3 ? 64 : 32;
-    const IR::UAny data = Mem(AtomicAddress(*this, Rn), size_t(1) << size, IR::AccType::ORDERED);
+    const IR::UAny data = Mem(AtomicAddress(*this, Rn), size_t(1) << size, IR::AccType::ORDEREDPC);
     X(regsize, Rt, ZeroExtend(data, regsize));
     return true;
 }
@@ -95,7 +95,7 @@ bool TranslatorVisitor::STLUR_LDAPUR(Imm<2> sz, Imm<2> opc, Imm<9> imm9, Reg Rn,
         Mem(address, size_t(1) << size, IR::AccType::ORDERED, X(datasize, Rt));
         return true;
     }
-    const IR::UAny data = Mem(address, size_t(1) << size, IR::AccType::ORDERED);
+    const IR::UAny data = Mem(address, size_t(1) << size, IR::AccType::ORDEREDPC);
     if (o == 1) {
         const size_t regsize = size == 3 ? 64 : 32;
         X(regsize, Rt, ZeroExtend(data, regsize));

@@ -29,7 +29,7 @@ using namespace oaknut::util;
 namespace {
 
 bool IsOrdered(IR::AccType acctype) {
-    return acctype == IR::AccType::ORDERED || acctype == IR::AccType::ORDEREDRW || acctype == IR::AccType::LIMITEDORDERED;
+    return acctype == IR::AccType::ORDERED || acctype == IR::AccType::ORDEREDRW || acctype == IR::AccType::LIMITEDORDERED || acctype == IR::AccType::ORDEREDPC;
 }
 
 LinkTarget ReadMemoryLinkTarget(size_t bitsize) {

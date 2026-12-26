@@ -756,7 +756,7 @@ public:
         for (size_t blocks = 0; blocks < 64; blocks++) {
             size_t n = 0;
             interp_leave = &leave;
-            const InterpStop r = InterpretBlock(jit_state, conf.callbacks, 256, n);
+            const InterpStop r = InterpretBlock(jit_state, conf.callbacks, 256, n, conf.fence_before_acquire_loads);
             interp_leave = nullptr;
             blocks_run = blocks_run + 1;
             insns_run = insns_run + n;

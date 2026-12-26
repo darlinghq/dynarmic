@@ -41,6 +41,7 @@ inline u64 Ror(u64 v, unsigned r, unsigned size) {
 struct Interp {
     A64JitState& s;
     A64::UserCallbacks* cb;
+    bool fence_before_acquire_loads;
 
     u64 X(u32 n) const { return n == 31 ? 0 : s.reg[n]; }
     u64 XSP(u32 n) const { return n == 31 ? s.sp : s.reg[n]; }
@@ -624,6 +625,9 @@ struct Interp {
             return true;
         }
         if ((insn & 0x3FFFFC00) == 0x08DFFC00 || (insn & 0x3FFFFC00) == 0x38BFC000) {  // LDAR, LDAPR
+            if (fence_before_acquire_loads && (insn & 0x3FFFFC00) == 0x08DFFC00) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
             const unsigned bytes = 1u << Bits(insn, 31, 30);
             const Val v = Load(XSP(rn), bytes);  // an x86 load is an acquire
             Commit(v, bytes, false, rd, false, bytes == 8);
@@ -631,7 +635,9 @@ struct Interp {
         }
         if ((insn & 0x3FFFFC00) == 0x089FFC00) {  // STLR
             Store(XSP(rn), 1u << Bits(insn, 31, 30), false, rd);
-            std::atomic_thread_fence(std::memory_order_seq_cst);  // a later LDAR must not pass it (the JIT's xchg)
+            if (!fence_before_acquire_loads) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);  // a later LDAR must not pass it (the JIT's xchg)
+            }
             return true;
         }
 
@@ -649,8 +655,9 @@ struct Interp {
 
 }  // namespace
 
-InterpStop InterpretBlock(A64JitState& st, A64::UserCallbacks* cb, size_t max_insns, size_t& executed) {
-    Interp in{st, cb};
+InterpStop InterpretBlock(A64JitState& st, A64::UserCallbacks* cb, size_t max_insns, size_t& executed,
+                          bool fence_before_acquire_loads) {
+    Interp in{st, cb, fence_before_acquire_loads};
     executed = 0;
     while (executed < max_insns) {
         const u64 pc = st.pc;

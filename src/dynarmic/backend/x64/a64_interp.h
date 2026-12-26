@@ -29,6 +29,7 @@ enum class InterpStop {
 
 /// Runs guest instructions from st.pc until the first branch (included) or an instruction it does not support.
 /// executed: how many it ran.
-InterpStop InterpretBlock(A64JitState& st, A64::UserCallbacks* cb, size_t max_insns, size_t& executed);
+InterpStop InterpretBlock(A64JitState& st, A64::UserCallbacks* cb, size_t max_insns, size_t& executed,
+                          bool fence_before_acquire_loads = false);
 
 }  // namespace Dynarmic::Backend::X64
