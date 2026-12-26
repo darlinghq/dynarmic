@@ -182,6 +182,7 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     }
     MixInto(h, code.GetConstantPoolTotalBytes());
     MixInto(h, fast_dispatch_table_size);
+    MixInto(h, conf.fold_addresses_with_halt_check);  // not a layout, but another kind of code
     return h;
 }
 
