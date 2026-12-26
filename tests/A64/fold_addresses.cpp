@@ -8,6 +8,7 @@
 // arrives, no register changes, and where it stops the CPU the state is the same.
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -42,14 +43,17 @@ public:
     enum class Kind { Fast, Slow, ReadOnly, Denied };
     static constexpr Kind kPages[] = {Kind::Fast, Kind::Slow, Kind::Fast, Kind::ReadOnly, Kind::Fast, Kind::Slow, Kind::Slow, Kind::Denied, Kind::Fast};
     static constexpr size_t kSize = std::size(kPages) * kPageSize;
+    static constexpr u64 kReserved = u64(1) << 40;
 
     Memory() {
         const int fd = memfd_create("dynarmic-test", 0);
         REQUIRE(ftruncate(fd, kSize) == 0);
-        // with a page on both sides that no access gets to: what is mapped there otherwise is not the test's
-        reserved = static_cast<u8*>(mmap(nullptr, kSize + 2 * kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        // In the middle of 1 TB that nothing else is in, aligned to its size: a pointer that a narrow store changed in any of
+        // its lower five bytes still points there, and the access faults.
+        reserved = static_cast<u8*>(mmap(nullptr, 2 * kReserved, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
         REQUIRE(reserved != MAP_FAILED);
-        guest = static_cast<u8*>(mmap(reserved + kPageSize, kSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0));
+        u8* const middle = reserved + (-reinterpret_cast<u64>(reserved) & (kReserved - 1)) + kReserved / 2;
+        guest = static_cast<u8*>(mmap(middle, kSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0));
         all = static_cast<u8*>(mmap(nullptr, kSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
         close(fd);
         REQUIRE((guest != MAP_FAILED && all != MAP_FAILED));
@@ -59,7 +63,7 @@ public:
         }
     }
     ~Memory() {
-        munmap(reserved, kSize + 2 * kPageSize);
+        munmap(reserved, 2 * kReserved);
         munmap(all, kSize);
     }
     Memory(const Memory&) = delete;
@@ -493,7 +497,7 @@ TEST_CASE("Folded addresses: faults while another thread invalidates the block",
     std::thread invalidator{[&] {
         while (!stop) {
             other.InvalidateCacheRange(kCode, code.size() * 4);
-            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds{20});  // the lock has to be free for the other thread too
         }
     }};
     constexpr u64 kLoops = 200;
