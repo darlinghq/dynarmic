@@ -84,7 +84,7 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
                 if (mcl::bit_cast<u64>(fn) == fc.call_rip) {
                     const auto [ordered, bitsize, vaddr_idx, value_idx] = key;
                     address_reg = value_idx == 8 ? 9 : 8;
-                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->at(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
+                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->find(std::make_tuple(ordered, bitsize, address_reg, value_idx))->second);
                     break;
                 }
             }

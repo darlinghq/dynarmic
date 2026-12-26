@@ -132,4 +132,11 @@ void ABI_PopCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc e
     ABI_PopRegistersAndAdjustStack(code, 0, regs);
 }
 
+size_t ABI_CallerSaveStackSize(std::optional<HostLoc> exception) {
+    const auto saved = [&](HostLoc reg) { return reg != exception; };
+    const size_t num_gprs = std::count_if(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), [&](HostLoc reg) { return saved(reg) && HostLocIsGPR(reg); });
+    const size_t num_xmms = std::count_if(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end(), [&](HostLoc reg) { return saved(reg) && HostLocIsXMM(reg); });
+    return num_gprs * sizeof(u64) + CalculateFrameInfo(num_gprs, num_xmms, 0).stack_subtraction;
+}
+
 }  // namespace Dynarmic::Backend::X64

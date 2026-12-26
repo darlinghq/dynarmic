@@ -67,7 +67,9 @@ if ("riscv" IN_LIST ARCHITECTURE)
 endif()
 
 if ("x86_64" IN_LIST ARCHITECTURE)
-    target_link_libraries(dynarmic_tests PRIVATE xbyak::xbyak)
+    target_link_libraries(dynarmic_tests PRIVATE xbyak::xbyak tsl::robin_map)
+    # as for the library: both have inline functions of xbyak.h, and the linker keeps one of each
+    target_compile_definitions(dynarmic_tests PRIVATE XBYAK_STRICT_CHECK_MEM_REG_SIZE=0)
 
     if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/shared_profile.cpp)
@@ -76,6 +78,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         set_tests_properties(dynarmic_shared_profile PROPERTIES ENVIRONMENT "X86SIM_A64_PROFILE=1")
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/drop_live.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/dispatch_table.cpp)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" A64/fallback_thunks.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/x86sim_codegen.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/recompile_on_fault.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" x64/recompile_marker_table.cpp)
