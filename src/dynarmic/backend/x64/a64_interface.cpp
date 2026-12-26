@@ -29,6 +29,7 @@
 #include "dynarmic/backend/x64/devirtualize.h"
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
+#include "dynarmic/backend/x64/run_counts.h"
 #include "dynarmic/common/atomic.h"
 #include "dynarmic/common/x64_disassemble.h"
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
@@ -695,27 +696,27 @@ public:
         if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend || emitter.InStaticImage(loc)) {
             return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
         }
-        auto it = interp_counts.find(loc.Value());
-        if (it == interp_counts.end()) {
+        int count = interp_counts.Get(loc.Value());
+        if (count < 0) {
             // Loaded translations need no warming up. Asked once per block: code is loaded before it first runs.
             if (emitter.CachedBlockWaiting(loc)) {
                 return false;
             }
-            // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K, 12 MB of buckets
-            // per thread in SpringBoard). Past kInterpCountsMax, forget them: one that comes back runs in the
-            // interpreter up to interpret_threshold more times.
+            // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K).
+            // Past kInterpCountsMax, forget them: one that comes back runs in the interpreter up to
+            // interpret_threshold more times.
             if (interp_counts.size() >= kInterpCountsMax) {
-                tsl::robin_map<u64, u32, PcHash>{}.swap(interp_counts);
+                interp_counts.Clear();
             }
-            it = interp_counts.insert({loc.Value(), 0}).first;
+            count = 0;
         }
-        if (it.value() >= conf.interpret_threshold) {
+        if (static_cast<size_t>(count) >= std::min<size_t>(conf.interpret_threshold, RunCounts::kMaxCount)) {
             if (translating) {
-                interp_counts.erase(it);
+                interp_counts.Erase(loc.Value());
             }
             return false;
         }
-        it.value()++;
+        interp_counts.Set(loc.Value(), static_cast<u32>(count) + 1);
         return true;
     }
     CodePtr InterpStub() {
@@ -760,7 +761,7 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                interp_counts[next.Value()] = static_cast<u32>(conf.interpret_threshold);
+                interp_counts.Set(next.Value(), static_cast<u32>(std::min<size_t>(conf.interpret_threshold, RunCounts::kMaxCount)));
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -772,7 +773,7 @@ public:
         __atomic_fetch_add(&shared->stats.interp_insns, insns_run, __ATOMIC_RELAXED);
     }
     static constexpr size_t kInterpCountsMax = 64 * 1024;
-    tsl::robin_map<u64, u32, PcHash> interp_counts;  // x86Sim: WantInterpret
+    RunCounts interp_counts;  // x86Sim: WantInterpret
     sigjmp_buf* interp_leave = nullptr;  // x86Sim: set while InterpretBlock runs on this Jit's innermost Run
     bool InInterpreter() const {
         return interp_leave != nullptr;
