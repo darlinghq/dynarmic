@@ -404,7 +404,8 @@ struct UserConfig {
     /// callback that stops execution (HaltExecution) still sees the right state once Run() returns.
     bool memory_callbacks_access_registers = true;
 
-    /// A compare need not store NZCV at the end of a block where the next one writes the flags before it reads them. Nothing is
+    /// A compare need not store NZCV at the end of a block where the next one writes the flags before it reads them. Where only
+    /// some of the ways out of a block lead to code that may read them, they are stored on the way there. Nothing is
     /// assumed about how code uses them, and nothing depends on what that code was when the block was translated: the guest's
     /// NZCV is right wherever it can be seen or read, at a halt too.
     /// The one exception, as within a block with or without this: a load or store faults between a compare and the instruction

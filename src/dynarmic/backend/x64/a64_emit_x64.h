@@ -80,6 +80,8 @@ struct A64EmitContext final : public EmitContext {
         HostFlags kind;
         bool in_host;  // the host flags have them still
         std::optional<Redo> redo;
+        // The targets that may read them (bit 0: a side exit's, or then_; bit 1: else_): the way there stores them, from the host flags
+        u8 stored_for = 0;
     };
     std::vector<ExitWithoutFlags> exits_without_flags;
     std::optional<ExitWithoutFlags> ExitOf(const IR::Inst* exit) const {

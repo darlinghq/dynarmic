@@ -29,6 +29,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <fmt/format.h>
 #include <mcl/scope_exit.hpp>
 #include <mcl/stdint.hpp>
@@ -592,6 +593,200 @@ TEST_CASE("Flags ahead: a target that is replaced, by each exit", "[a64][flags-a
     older.env.code = program(writes);
     REQUIRE(run(older, halt) == expected);
     REQUIRE(run(older, halt) == expected);
+}
+
+// A conditional exit where one side reads the flags and the other one writes them first: they are stored on the way to the one
+// that reads them only, and not where a load between the compare and the exit may fault, after which the program goes on there.
+struct OneSided {
+    std::vector<u32> compare;  // equal operands but where the comment says something else
+    u32 exit;                  // taken; its inverse is not
+    bool leaves_out = true;    // the flags, for the side that writes them
+};
+constexpr u32 kCbzX5 = 0xB4000005, kLoadX11 = 0xF940012B, kTrap = 0xD43E0000;
+const std::vector<OneSided> kOneSided{
+    {{0xEB03005F}, 0x54000000},                     // cmp x2, x3; b.eq
+    {{0xEB05005F}, 0x54000001},                     // cmp x2, x5 (0); b.ne
+    {{0xF100245F}, 0x54000004},                     // cmp x2, #9; b.mi
+    {{0xEB030042}, 0x54000000},                     // subs x2, x2, x3; b.eq
+    {{0xAB06005F}, 0x54000001},                     // cmn x2, x6 (6, and a carry); b.ne
+    {{0xEA05005F}, 0x54000000},                     // tst x2, x5; b.eq
+    {{0xEB05005F, 0xFA430040}, 0x54000001, false},  // cmp x2, x5; ccmp x2, x3, #0, eq (does not compare); b.ne: 0, as flags left out look
+    {{0xEB05005F, 0xFA430042}, 0x54000001},         // ccmp x2, x3, #2, eq
+    {{0xEB05005F, 0xFA430046}, 0x54000000},         // ccmp x2, x3, #6, eq; b.eq
+    {{0xEB05005F, 0xFA430041}, 0x54000001, false},  // ccmp x2, x3, #1, eq: flags the host's compare can't give
+    {{0x1E632040}, 0x54000000},                     // fcmp d2, d3; b.eq
+    {{0x1E672040}, 0x54000004},                     // fcmp d2, d7 (greater); b.mi
+    {{0x1E6220E0}, 0x5400000A},                     // fcmp d7, d2; b.ge
+    {{0xEB03005F}, kCbzX5, false},                  // cmp x2, x3; cbz x5: not a condition on the flags
+};
+
+struct OneSidedProgram {
+    std::vector<u32> code = std::vector<u32>(40, kSvc);
+    size_t taken_at, other_at;
+    static constexpr size_t kStart = 16;
+    static constexpr u64 kPC = kCode + kStart * 4;
+
+    // ends_block: no side exit, as the block has all it may have; between: an instruction between the compare and the exit, or 0
+    OneSidedProgram(const OneSided& c, bool taken_reads, bool taken, bool ends_block, bool backward, u32 between) {
+        size_t at = kStart;
+        for (int n = 0; ends_block && n < 3; n++, at++) {
+            code[at] = 0xB5000005 | static_cast<u32>(36 - at) << 5;  // cbnz x5
+        }
+        std::copy(c.compare.begin(), c.compare.end(), code.begin() + at);
+        at += c.compare.size();
+        if (between) {
+            code[at++] = between;
+        }
+        taken_at = backward ? 4 : 28;
+        other_at = at + 1;
+        code[at] = (taken ? c.exit : c.exit ^ (c.exit == kCbzX5 ? 1u << 24 : 1u)) | (static_cast<u32>(taken_at - at) & 0x7FFFF) << 5;
+        Put(taken_at, taken_reads);
+        Put(other_at, !taken_reads);
+    }
+
+    // Whether the flags are left out for the side that writes them, once it is linked
+    static bool LeavesOut(const OneSided& c, bool taken_reads, bool ends_block, bool backward) {
+        if (!taken_reads && !backward && !ends_block) {
+            return false;  // a side exit: the other side is in the same block, and reads them after a load that may fault
+        }
+        if (!taken_reads && backward && c.compare.size() == 2) {
+            return false;  // that link looks for a halt, by a compare, and a ccmp can't be done again after it
+        }
+        return c.leaves_out;
+    }
+
+    // The load shows the flags when it faults
+    void Put(size_t at, bool reads) {
+        const std::array<u32, 4> side = reads ? std::array{kLoadX11, 0xD53B4204u, 0xF100041Fu, kSvc}   // mrs x4, nzcv; cmp x0, #1
+                                              : std::array{kLoadX11, 0xF100041Fu, 0xD53B4204u, kSvc};
+        std::copy(side.begin(), side.end(), code.begin() + at);
+    }
+
+    static State Start() {
+        State start{};
+        start.regs[0] = 5;
+        start.regs[2] = start.regs[3] = 7;
+        start.regs[6] = ~u64(0);
+        start.regs[9] = 0x1000;
+        start.pstate = 0x50000000;
+        start.doubles.fill(0x4014000000000000);
+        start.doubles[7] = 0x401C000000000000;
+        return start;
+    }
+};
+
+// What is right: the program one instruction at a time, and with the option off
+TEST_CASE("Flags ahead: one side of an exit reads the flags", "[a64][flags-ahead]") {
+    const OneSided c = GENERATE(from_range(kOneSided));
+    const bool taken_reads = GENERATE(false, true), taken = GENERATE(false, true), ends_block = GENERATE(false, true), backward = GENERATE(false, true);
+    const u32 between = GENERATE(0u, kLoadX11, kTrap);
+    const bool set = GENERATE(false, true);  // the handler of the fault between the compare and the exit sets other flags
+    if (set && between != kLoadX11) {
+        return;
+    }
+    CAPTURE(c.compare, c.exit, taken_reads, taken, ends_block, backward, between, set);
+    const OneSidedProgram program{c, taken_reads, taken, ends_block, backward, between};
+    const State start = OneSidedProgram::Start();
+    Process ahead{program.code}, plain{program.code, Process::Kind::Plain}, steps{program.code};
+    const auto run = [&](Process& process, bool step = false) {
+        if (set) {
+            process.on_fault = [&process] { process.jit->SetPstate(0x90000000); };  // less: other sides than equal, or than greater
+        }
+        return process.Run(OneSidedProgram::kPC, start, step);
+    };
+    const State expected = run(steps, true);
+    const size_t events = between ? 2 : 1;
+    REQUIRE(steps.seen.size() == events);
+    REQUIRE(run(plain) == expected);
+    REQUIRE(plain.SawTheSame(steps));
+    REQUIRE(plain.seen.back().pstate == steps.seen.back().pstate);
+
+    // Neither side is translated at first, so nothing is linked; then both are; then the links are taken back, and made again.
+    for (const bool linked : {false, true, true, false, true}) {
+        CAPTURE(linked);
+        if (!linked) {
+            ahead.jit->InvalidateCacheRange(kCode + program.taken_at * 4, 4 * 4);
+            ahead.jit->InvalidateCacheRange(kCode + program.other_at * 4, 4 * 4);
+        }
+        REQUIRE(run(ahead) == expected);
+        REQUIRE(ahead.SawTheSame(steps));
+        REQUIRE(ahead.seen.size() == events);
+        const bool right = ahead.seen.back().pstate == steps.seen.back().pstate;
+        if (taken == taken_reads || set) {
+            REQUIRE(right);
+        } else if (!between && linked) {
+            REQUIRE(right == !OneSidedProgram::LeavesOut(c, taken_reads, ends_block, backward));
+        }
+    }
+    // A stop that is asked for between the compare and the exit
+    if (between == kLoadX11) {
+        ahead.env.never_faults = steps.env.never_faults = true;
+        ahead.env.halts = true;
+        const State without_faults = run(steps, true);
+        for (int n = 0; n < 2; n++) {
+            REQUIRE(run(ahead) == without_faults);
+            REQUIRE(ahead.SawTheSame(steps));
+        }
+    }
+}
+
+// The same from saved blocks, whose exits are linked when they are loaded, and then with the two sides changed for each other
+TEST_CASE("Flags ahead: one side of an exit reads the flags, saved blocks", "[a64][flags-ahead]") {
+    const OneSided c = GENERATE(from_range(kOneSided));
+    const bool taken_reads = GENERATE(false, true), taken = GENERATE(false, true), ends_block = GENERATE(false, true), backward = GENERATE(false, true);
+    const bool from_region = GENERATE(false, true);
+    CAPTURE(c.compare, c.exit, taken_reads, taken, ends_block, backward, from_region);
+    const OneSidedProgram program{c, taken_reads, taken, ends_block, backward, 0}, changed{c, !taken_reads, taken, ends_block, backward, 0};
+    const State start = OneSidedProgram::Start();
+    const u64 end = kCode + program.code.size() * 4;
+    const File file{std::tmpfile(), &std::fclose};
+    std::vector<u8> data;
+    {
+        Process builder{program.code};
+        const auto pretranslate = [&] {
+            std::vector<u64> successors;
+            for (const u64 pc : {OneSidedProgram::kPC, kCode + program.taken_at * 4, kCode + program.other_at * 4}) {
+                REQUIRE(builder.jit->PretranslateCollect(pc, successors));
+            }
+        };
+        if (from_region) {
+            u64 area = 0, pool_begin = 0, pool_end = 0;
+            A64::Jit::ImageAreaLayout(*builder.shared, area, pool_begin, pool_end);
+            REQUIRE(A64::Jit::BeginImageRegion(*builder.shared, 0, 8 << 20, pool_begin, 0x10000));
+            pretranslate();
+            REQUIRE(A64::Jit::SaveImageRegion(*builder.shared, file.get(), kKey, 1) > 0);
+            REQUIRE(std::fflush(file.get()) == 0);
+            A64::Jit::EndImageRegion(*builder.shared);
+        } else {
+            pretranslate();
+            data.resize(A64::Jit::SaveImageCache(*builder.shared, file.get(), kKey, 1, std::vector<std::pair<u64, u64>>{{kCode, end}}));
+            REQUIRE(!data.empty());
+            std::rewind(file.get());
+            REQUIRE(std::fread(data.data(), 1, data.size(), file.get()) == data.size());
+        }
+    }
+    Process ahead{program.code}, steps{program.code};
+    REQUIRE((from_region ? A64::Jit::LoadImageRegion(*ahead.shared, fileno(file.get()), 0, kKey, 1)
+                         : A64::Jit::LoadImageCache(*ahead.shared, data.data(), data.size(), kKey, 1)) == 3);
+    REQUIRE(A64::Jit::ActivateCachedRange(*ahead.shared, kCode, end) == 3);
+    const auto check = [&](bool reads) {
+        const State expected = steps.Run(OneSidedProgram::kPC, start, true);
+        bool right = true;
+        for (int n = 0; n < 3; n++) {
+            REQUIRE(ahead.Run(OneSidedProgram::kPC, start) == expected);
+            REQUIRE(ahead.SawTheSame(steps));
+            right = ahead.seen.back().pstate == steps.seen.back().pstate;
+            REQUIRE((right || !reads));
+        }
+        return right;
+    };
+    REQUIRE(check(taken == taken_reads) == (taken == taken_reads || !OneSidedProgram::LeavesOut(c, taken_reads, ends_block, backward)));
+    ahead.env.code = steps.env.code = changed.code;
+    for (const size_t at : {program.taken_at, program.other_at}) {
+        ahead.jit->InvalidateCacheRange(kCode + at * 4, 4 * 4);
+        steps.jit->InvalidateCacheRange(kCode + at * 4, 4 * 4);
+    }
+    check(taken != taken_reads);
 }
 
 // Old flags outside a fault: only after a fault that showed them, until the next write, and a handler can set others.
