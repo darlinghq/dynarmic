@@ -136,6 +136,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         fast_dispatch_entries = kFirstFastDispatchEntries;  // else the emitted code fills it by itself
     }
     SetNearEntries(FastDispatchEntries() < fast_dispatch_table_size ? kFirstNearEntries : kNearEntries);
+    check_unread_flags = conf.check_unread_flags;
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenFoldedFixups();
@@ -328,7 +329,7 @@ static bool KeepsHostFlags(const IR::Inst& inst) {
     }
 }
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead& flags_ahead) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -384,12 +385,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     A64EmitContext ctx{conf, reg_alloc, block};
     ctx.pinned_guest_regs = pinned_guest_regs;
     ctx.checked_memory = !checked_blocks.empty() && checked_blocks.count(block.Location().Value());
+    const bool writes_flags_first = !ctx.IsSingleStep() && WritesFlagsFirst(block);
     FindComputedAtUse(ctx);
     FoldAddresses(ctx);
-    flag_lookahead.clear();
     x30_stored.reset();
     if (code.HostCallStack() && !ctx.IsSingleStep() && !conf.very_verbose_debugging_output) {
-        FindUnreadFlags(ctx);
+        FindUnreadFlags(ctx, flags_ahead);
     }
     code.SetCallFlag(&ctx.has_host_call);
     SCOPE_EXIT {
@@ -540,7 +541,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         EmitCallTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
         pending_call.reset();
     } else {
+        exit_without_flags = ctx.ExitOf(nullptr);
+        ASSERT(host_flags_hold_nzcv || !exit_without_flags || !exit_without_flags->in_host);
         EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+        exit_without_flags.reset();
     }
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
@@ -562,7 +566,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
     if (!terminal_links.empty() || !terminal_cold.empty()) {
         ASSERT(!terminal_links.empty());  // ColdCode finds the rest by them
-        code.BeginCold((terminal_links.size() + terminal_cold.size()) * 48);
+        code.BeginCold((terminal_links.size() + terminal_cold.size()) * 64);
         for (const auto* part : {&terminal_links, &terminal_cold}) {
             for (const auto& cold : *part) {
                 cold();
@@ -580,13 +584,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
     block_ranges.AddRange(range, descriptor);
-    for (const auto& [lo, hi] : flag_lookahead) {
-        if (lo < descriptor.PC() || hi > end_location.PC()) {
-            block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(lo, hi - 1), descriptor);
-        }
-    }
-
     auto bd = RegisterBlock(descriptor, entrypoint, size);
+    if (writes_flags_first) {
+        block_descriptors.find(descriptor).value().writes_flags_first = 1;
+        Patch(WithoutFlags(descriptor), entrypoint);
+    }
     // Track persistable blocks (no host calls; PC filter applied at save time).
     if (!ctx.has_host_call && !ctx.IsSingleStep()) {
         const u32 guest_bytes = static_cast<u32>(std::max<u64>(end_location.PC() - descriptor.PC(), 4));
@@ -604,7 +606,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (final_jump) {
         final_jump->chain_pc = joined && bd.persistable ? joined->chain_pc : descriptor.PC();
         if (aot_successors) {
-            aot_successors->push_back(final_jump->target.Value());  // last: the builder goes on with it
+            aot_successors->push_back(final_jump->target.Value() & ~kWithoutFlags);  // last: the builder goes on with it
         }
     }
     return bd;
@@ -2878,6 +2880,33 @@ void A64EmitX64::GenTerminalHandlers() {
         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a64_terminal_handler_fast_dispatch_hint");
     }
 
+    // The guest's flags from the host flags of a compare (EmitStoreFlags), by HostFlags
+    for (size_t kind = 0; code.HostCallStack() && kind < terminal_handler_store_flags.size(); kind++) {
+        code.align();
+        terminal_handler_store_flags[kind] = code.getCurr<const void*>();
+        if (kind == static_cast<size_t>(HostFlags::Arm) || kind == static_cast<size_t>(HostFlags::Sub)) {
+            code.mov(eax, 0);
+            if (kind == static_cast<size_t>(HostFlags::Sub)) {
+                code.cmc();
+            }
+            code.lahf();
+            code.seto(code.al);
+        } else {
+            // SetFpscrNzcvFromFlags; for ucomis of b and a, less and greater change places
+            code.mov(rax, kind == static_cast<size_t>(HostFlags::FpAB) ? 0x0101'4100'8000'0100 : 0x0101'4100'0100'8000);
+            code.sete(code.cl);
+            code.rcl(code.cl, 5);
+            code.shr(rax, code.cl);
+            code.movzx(eax, code.ax);
+        }
+        if (const auto p = PinnedHost(32)) {
+            code.mov(p->cvt32(), eax);
+        } else {
+            code.mov(dword[r15 + JSO(cpsr_nzcv)], eax);
+        }
+        code.ret();
+    }
+
     // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
     // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
     // loop. The `mov [r15 + pc], rax` was 7 bytes in every exit, dead once linked (~a fifth of the bytes of hot code
@@ -2968,11 +2997,13 @@ CodePtr A64EmitX64::EmitInterpStub(const void* fn) {
 // terminal emits it (patchable, with the halt check of a backward link); it may clobber anything, since the block is
 // left there. The path not taken jumps over it and keeps every register: RAX, EmitCond's and the link's scratch, is
 // reserved first so no live value is in it.
-void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target) {
+void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, const IR::Inst* inst, IR::LocationDescriptor target) {
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     host_cf_is_check_bit = false;
+    exit_without_flags = ctx.ExitOf(inst);
     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
+    exit_without_flags.reset();
 }
 
 void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
@@ -2981,9 +3012,10 @@ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[1].GetImmediateU64()};
     ASSERT(cond != IR::Cond::AL && cond != IR::Cond::NV);
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // a mov at most: the host flags (host_flags_hold_nzcv) survive
+    ASSERT(host_flags_hold_nzcv || !ctx.ExitOf(inst) || !ctx.ExitOf(inst)->in_host);
     // EQ/NE, CS/CC, ... GT/LE: the inverse condition is the pair's other half
     Xbyak::Label stay = EmitCond(static_cast<IR::Cond>(static_cast<int>(cond) ^ 1));
-    EmitSideExitLink(ctx, target);
+    EmitSideExitLink(ctx, inst, target);
     code.L(stay);
 }
 
@@ -3004,17 +3036,13 @@ void A64EmitX64::EmitA64SideExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     } else {
         code.jz(stay, code.T_NEAR);
     }
-    EmitSideExitLink(ctx, target);
+    EmitSideExitLink(ctx, inst, target);
     code.L(stay);
 }
 
 void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
-    if (nzcv_pinned) {
-        code.mov(result, *nzcv_pinned);
-    } else {
-        code.mov(result, dword[r15 + JSO(cpsr_nzcv)]);
-    }
+    LoadNZCV(result);
     code.shr(result, NZCV::x64_c_flag_bit);
     code.and_(result, 1);
     ctx.reg_alloc.DefineValue(inst, result);
@@ -3023,11 +3051,7 @@ void A64EmitX64::EmitA64GetCFlag(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64GetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg32 nzcv_raw = ctx.reg_alloc.ScratchGpr().cvt32();
 
-    if (nzcv_pinned) {
-        code.mov(nzcv_raw, *nzcv_pinned);
-    } else {
-        code.mov(nzcv_raw, dword[r15 + JSO(cpsr_nzcv)]);
-    }
+    LoadNZCV(nzcv_raw);
 
     if (code.HasHostFeature(HostFeature::FastBMI2)) {
         const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
@@ -3066,6 +3090,13 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
 void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (ctx.FlagsOnly(inst)) {
+        if (check_unread_flags) {  // (movs: the host flags stay)
+            if (nzcv_pinned) {
+                code.mov(*nzcv_pinned, kStaleNZCV);
+            } else {
+                code.mov(dword[r15 + JSO(cpsr_nzcv)], kStaleNZCV);
+            }
+        }
         return;
     }
     const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
@@ -3618,8 +3649,11 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
 // calls in bounds, by one compare of rsp: HaltExecution takes the room away. This is their other side; it comes back to go_on.
 // target: where the guest goes, if [r15 + pc] doesn't say.
 void A64EmitX64::EmitNoRoom(std::shared_ptr<Xbyak::Label> full, std::shared_ptr<Xbyak::Label> go_on, std::optional<IR::LocationDescriptor> target) {
-    terminal_cold.push_back([this, full, go_on, target, pc_unstored = pc_in_rax] {
+    terminal_cold.push_back([this, full, go_on, target, pc_unstored = pc_in_rax, without_flags = exit_without_flags] {
         code.L(*full);
+        if (without_flags) {
+            EmitStoreFlags(*without_flags);
+        }
         if (target) {
             code.mov(rax, A64::LocationDescriptor{*target}.PC());
         }
@@ -3648,17 +3682,37 @@ void A64EmitX64::EmitCallReturnSite(IR::LocationDescriptor next) {
 std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
     const u8* p = link_stub;
     while (*p != 0xCC) {  // int3
-        const u32 w = p[0] | p[1] << 8 | p[2] << 16;
-        if (p[0] == 0xB8 || p[0] == 0xE8 || p[0] == 0xE9) {  // mov eax, imm32; call, jmp rel32
-            p += 5;
-        } else if (p[0] == 0xEB) {  // jmp rel8: right behind the prelude
-            p += 2;
-        } else if ((w & 0xFFFF) == 0xB848) {  // mov rax, imm64
-            p += 10;
-        } else if (w == 0xC0C748 || w == 0x878949 || w == 0x058D48) {  // mov rax, simm32; mov [r15 + disp32], rax; lea rax, [rip + disp32]
-            p += 7;
+        const auto with_modrm = [](const u8* modrm) -> size_t {
+            const u8 mod = *modrm >> 6, rm = *modrm & 7;
+            const bool sib = mod != 3 && rm == 4;
+            const bool disp32 = mod == 2 || (mod == 0 && (rm == 5 || (sib && (modrm[1] & 7) == 5)));
+            return 1 + sib + (disp32 ? 4 : mod == 1 ? 1 : 0);
+        };
+        const u8* const start = p;
+        while (*p == 0xF2 || *p == 0xF3 || *p == 0x66) {
+            p++;
+        }
+        const bool wide = (*p & 0xF8) == 0x48;
+        p += (*p & 0xF0) == 0x40;  // rex
+        const u8 op = *p++;
+        if ((op & 0xF8) == 0xB8) {  // mov r, imm
+            p += wide ? 8 : 4;
+        } else if (op == 0xE8 || op == 0xE9) {  // call, jmp rel32
+            p += 4;
+        } else if (op == 0xEB) {  // jmp rel8: right behind the prelude
+            p += 1;
+        } else if (op == 0x05 || op == 0x25 || op == 0x2D || op == 0x3D) {  // add, and, sub, cmp eax, imm32
+            p += 4;
+        } else if (op == 0x81 || op == 0xC7) {  // add ... cmp, mov r/m, imm32
+            p += with_modrm(p) + 4;
+        } else if (op == 0x83) {  // the same, imm8
+            p += with_modrm(p) + 1;
+        } else if (op == 0x0F && (*p == 0x10 || *p == 0x2E || *p == 0x57)) {  // movss / movsd, ucomis, xorps
+            p += 1 + with_modrm(p + 1);
+        } else if (op == 0x01 || op == 0x03 || op == 0x21 || op == 0x23 || op == 0x29 || op == 0x2B || op == 0x39 || op == 0x3B || op == 0x85 || op == 0x89 || op == 0x8B || op == 0x8D) {
+            p += with_modrm(p);
         } else {
-            ASSERT_FALSE("unknown rarely run code {:02x} {:02x} {:02x}", p[0], p[1], p[2]);
+            ASSERT_FALSE("unknown rarely run code {:02x} {:02x} {:02x}", start[0], start[1], start[2]);
         }
     }
     return {link_stub, p + 1};
@@ -3682,20 +3736,107 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     }
     const CodePtr site = code.getCurr();
     code.dd(0);
+    if (exit_without_flags) {
+        target = WithoutFlags(target);
+    }
     if (op == kJmp) {
         final_jump = FinalJump{emitting, target, start, static_cast<const u8*>(site), 0, 0, false};
     }
-    terminal_links.push_back([this, site, target] {
+    terminal_links.push_back([this, site, target, without_flags = exit_without_flags] {
         const s32 stub = static_cast<s32>(code.getCurr<const u8*>() - reinterpret_cast<const u8*>(site));
         if (final_jump && final_jump->site == site) {
             final_jump->stub = stub;
         }
+        if (without_flags) {
+            EmitStoreFlags(*without_flags);
+        }
         code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.jmp(terminal_handler_store_pc_dispatch);
         patch_information.Add(target, PatchInformation::REL32, site, stub);
-        const auto bb = GetBasicBlock(target);
-        WriteRel32(site, bb ? bb->entrypoint : nullptr, stub);
+        const auto bb = GetBasicBlock(IR::LocationDescriptor{target.Value() & ~kWithoutFlags});
+        WriteRel32(site, bb && (!without_flags || bb->writes_flags_first) ? bb->entrypoint : nullptr, stub);
     });
+}
+
+// The code of the registered block that a link to target may go to
+CodePtr A64EmitX64::LinkedTo(IR::LocationDescriptor target) const {
+    const auto it = block_descriptors.find(IR::LocationDescriptor{target.Value() & ~kWithoutFlags});
+    if (it == block_descriptors.end() || ((target.Value() & kWithoutFlags) != 0 && !it->second.writes_flags_first)) {
+        return nullptr;
+    }
+    return it->second.entrypoint;
+}
+
+void A64EmitX64::EmitStoreFlags(const A64EmitContext::ExitWithoutFlags& e) {
+    if (!e.in_host) {
+        EmitRedo(*e.redo, e.kind);
+    }
+    code.call(terminal_handler_store_flags[static_cast<size_t>(e.kind)]);
+}
+
+// Leaves the compare's host flags. In code that rarely runs, after the end of a block: every scratch register is free.
+void A64EmitX64::EmitRedo(const A64EmitContext::Redo& redo, HostFlags kind) {
+    using Op = A64EmitContext::Redo::Op;
+    if (redo.op == Op::Fp) {
+        const auto load = [&](const Xbyak::Xmm& to, int guest) {
+            if (guest < 0) {
+                code.xorps(to, to);
+            } else if (redo.wide) {
+                code.movsd(to, qword[r15 + JSO(vec) + 16 * static_cast<size_t>(guest)]);
+            } else {
+                code.movss(to, dword[r15 + JSO(vec) + 16 * static_cast<size_t>(guest)]);
+            }
+        };
+        load(xmm0, kind == HostFlags::FpAB ? redo.a : redo.b);
+        load(xmm1, kind == HostFlags::FpAB ? redo.b : redo.a);
+        if (redo.wide) {
+            code.ucomisd(xmm0, xmm1);
+        } else {
+            code.ucomiss(xmm0, xmm1);
+        }
+        return;
+    }
+    const int bits = redo.wide ? 64 : 32;
+    const Xbyak::Reg to = rax.changeBit(bits);
+    const auto apply = [&](auto&& op, int guest, s32 imm) {
+        if (guest < 0) {
+            op(to, static_cast<u32>(imm));
+        } else if (const auto p = PinnedHost(guest)) {
+            op(to, p->changeBit(bits));
+        } else {
+            op(to, code.ptr[r15 + GuestRegOffset(guest)]);
+        }
+    };
+    if (redo.a < 0) {
+        code.mov(rax, static_cast<u64>(static_cast<s64>(redo.imm_a)));
+    } else {
+        apply([&](const auto& x, const auto& y) { code.mov(x, y); }, redo.a, 0);
+    }
+    const auto add = [&](const auto& x, const auto& y) { code.add(x, y); };
+    const auto sub = [&](const auto& x, const auto& y) { code.sub(x, y); };
+    const auto cmp = [&](const auto& x, const auto& y) { code.cmp(x, y); };
+    const auto and_ = [&](const auto& x, const auto& y) { code.and_(x, y); };
+    switch (redo.op) {
+    case Op::Sub:
+        if (redo.from_result) {
+            apply(add, redo.b, redo.imm_b);
+        }
+        apply(cmp, redo.b, redo.imm_b);
+        break;
+    case Op::Add:
+        if (redo.from_result) {
+            apply(sub, redo.b, redo.imm_b);
+        }
+        apply(add, redo.b, redo.imm_b);
+        break;
+    default:
+        if (redo.from_result) {
+            code.test(to, to);
+        } else {
+            apply(and_, redo.b, redo.imm_b);
+        }
+        break;
+    }
 }
 
 // The end of a block on a host condition: a jcc straight to a forward target, the other side after it.
@@ -3727,177 +3868,6 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
         code.L(pass);
         EmitTerminal(then_, initial_location, is_single_step);
     }
-}
-
-// Whether an instruction that leaves the flags alone does something for the function's caller: it computes x0 or v0, or stores.
-// Not from or to the stack: that may save a register, or give it back.
-static bool WorksForCaller(u32 i) {
-    const bool on_stack = (i >> 5 & 31) == 31;
-    if ((i & 0x3A40'0000) == 0x2800'0000 || (i & 0x3AC0'0000) == 0x3800'0000) {  // stp; str and stur
-        return !on_stack;
-    }
-    if ((i & 0x3A40'0000) == 0x3840'0000) {  // ldr, ldur of one register (not str q, prfm)
-        return (i & 31) == 0 && !on_stack;
-    }
-    return (i & 31) == 0 && ((i & 0x1C00'0000) == 0x1000'0000 || (i & 0x0E00'0000) == 0x0A00'0000 || (i & 0x0E00'0000) == 0x0E00'0000);
-}
-
-// x86Sim: guest flags. A compare is nearly always read by the branch or select right after it and then overwritten, but the
-// block that ends in the branch can't see that: it stored NZCV (cmc, lahf, seto, mov) for its successors. This looks ahead in
-// the guest code: where no path reads NZCV before it writes it, the compare leaves the host flags only.
-bool A64EmitX64::FlagsUnreadAt(u64 pc, FlagsPath path, int budget, int depth) {
-    if (!conf.flags_look_ahead) {
-        return false;
-    }
-    const u64 start = pc;
-    bool frame_restored = false;
-    const auto done = [&](bool unread) {
-        if (unread) {
-            flag_lookahead.emplace_back(start, pc + 4);
-        }
-        return unread;
-    };
-    for (; budget > 0; budget--, pc += 4) {
-        const auto word = conf.callbacks->MemoryReadCode(pc);
-        if (!word) {
-            return false;
-        }
-        const u32 i = *word;
-        // writes all four: adds/subs (immediate, shifted, extended), ands/bics (immediate, shifted), fcmp
-        if ((i & 0x3F80'0000) == 0x3100'0000 || (i & 0x3F20'0000) == 0x2B00'0000 || (i & 0x3FE0'0000) == 0x2B20'0000 ||
-            (i & 0x7F80'0000) == 0x7200'0000 || (i & 0x7F00'0000) == 0x6A00'0000 || (i & 0xFF20'FC07) == 0x1E20'2000) {
-            return done(true);
-        }
-        // Calls and returns. The procedure call standard leaves the flags undefined across them, but not every bl calls a
-        // function by it: the compiler's outlined pieces of functions may end in "cmp; ret" or start with a csel, and Dart's
-        // identity stub returns the flags of a compare that it branched on itself. They are called directly and restore no
-        // frame. The outlined pieces are one straight line, and in code that was checked for it (no_flags_returned) nothing
-        // else returns flags.
-        if ((i & 0xFFFF'FFE0) == 0xD65F'03C0 || (i & 0xFFFF'FBFF) == 0xD65F'0BFF) {  // ret, retaa, retab
-            if (path == FlagsPath::Called && !(frame_restored && conf.flags_undefined_across_calls)) {
-                flags_returned = true;
-                return done(true);
-            }
-            const bool checked = path == FlagsPath::Worked && std::any_of(conf.no_flags_returned.begin(), conf.no_flags_returned.end(), [&](const auto& r) { return pc >= r.first && pc < r.second; });
-            return (frame_restored || checked) && conf.flags_undefined_across_calls && done(true);
-        }
-        if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
-            const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
-            return conf.flags_undefined_across_calls && !(call && FlagsReadAt(pc + 4)) && done(true);
-        }
-        if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
-            const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            bool returned;
-            if (depth <= 0 || FlagsReadAt(pc + 4) || !FlagsUnreadInCall(to, returned, budget - 1, depth - 1)) {
-                return false;
-            }
-            if (!returned) {
-                return done(true);
-            }
-            continue;
-        }
-        if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
-            frame_restored = true;
-        }
-        if ((i & 0xFC00'0000) == 0x1400'0000) {  // b
-            const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && FlagsUnreadAt(to, path, budget - 1, depth - 1) && done(true);
-        }
-        if ((i & 0x7E00'0000) == 0x3400'0000 || (i & 0x7E00'0000) == 0x3600'0000) {  // cbz/cbnz, tbz/tbnz
-            const bool bit = (i & 0x0200'0000) != 0;
-            const s64 off = bit ? static_cast<s64>(static_cast<s32>(i << 13) >> 18) * 4 : static_cast<s64>(static_cast<s32>(i << 8) >> 13) * 4;
-            if (path == FlagsPath::Straight) {
-                path = FlagsPath::Branched;
-            }
-            if (depth <= 0 || !FlagsUnreadAt(pc + off, path, budget - 1, depth - 1)) {
-                return false;
-            }
-            continue;
-        }
-        if (i == 0xD420'0020) {  // brk #1, the compiler's trap: the program ends here. It goes on after others (a debug trap)
-            return done(true);
-        }
-        const bool neutral_hint = (i & 0xFFFF'F01F) == 0xD503'201F || (i & 0xFFFF'F01F) == 0xD503'301F;  // nop, bti, pac*; barriers
-        if ((i & 0x1C00'0000) == 0x1400'0000 && !neutral_hint) {  // other branches (b.cond, br), exceptions, system
-            return false;
-        }
-        if ((i & 0x1E00'0000) == 0 || (i & 0x1FE0'0000) == 0x1A00'0000 || (i & 0x1FE0'0000) == 0x1A40'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 ||
-            (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0x3B20'0C00) == 0x1900'0400) {
-            return false;  // reserved / SVE / SME, adc/sbc/rmif/setf, ccmp, csel, fcsel, fccmp, cpy/set
-        }
-        if (path == FlagsPath::Branched && WorksForCaller(i)) {
-            path = FlagsPath::Worked;
-        }
-    }
-    return false;
-}
-
-// returned: whether the function may come back with the flags it was called with.
-bool A64EmitX64::FlagsUnreadInCall(u64 pc, bool& returned, int budget, int depth) {
-    const bool outer = std::exchange(flags_returned, false);
-    const bool unread = FlagsUnreadAt(pc, FlagsPath::Called, budget, depth);
-    returned = std::exchange(flags_returned, outer);
-    return unread;
-}
-
-// Whether the code a call returns to reads NZCV before it writes it: hand-written code keeps a compare across a call that it
-// knows to leave the flags alone (dav1d's save_tmvs in WebCore: cmp; blr; b.lt).
-bool A64EmitX64::FlagsReadAt(u64 pc) {
-    const u64 start = pc;
-    for (; pc < start + 16 * 4; pc += 4) {
-        const auto word = conf.callbacks->MemoryReadCode(pc);
-        if (!word) {
-            break;
-        }
-        const u32 i = *word;
-        if ((i & 0xFF00'0010) == 0x5400'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 || (i & 0x1FE0'FC00) == 0x1A00'0000 || (i & 0x3FE0'0000) == 0x3A40'0000 ||
-            (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0xFFFF'FFE0) == 0xD53B'4200) {
-            return true;  // b.cond, csel, adc / sbc, ccmp, fcsel, fccmp, mrs nzcv
-        }
-        if ((i & 0x3F80'0000) == 0x3100'0000 || (i & 0x3F00'0000) == 0x2B00'0000 || (i & 0x7F80'0000) == 0x7200'0000 || (i & 0x7F00'0000) == 0x6A00'0000 ||
-            (i & 0xFF20'FC07) == 0x1E20'2000 || (i & 0xFFFF'FC00) == 0x1E7E'0000 || (i & 0x1C00'0000) == 0x1400'0000) {
-            break;  // written (by fjcvtzs too), or the code goes elsewhere
-        }
-    }
-    flag_lookahead.emplace_back(start, pc + 4);
-    return false;
-}
-
-// return_pc: of the call the block ends in, if it does
-bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored, bool branched) {
-    if (!conf.flags_look_ahead) {
-        return false;
-    }
-    const auto at = [&](const IR::LocationDescriptor& l) {
-        const u64 pc = A64::LocationDescriptor{l}.PC();
-        if (!return_pc) {
-            return FlagsUnreadAt(pc, branched ? FlagsPath::Branched : FlagsPath::Straight);
-        }
-        bool returned;
-        return FlagsUnreadInCall(pc, returned) && (!returned || FlagsUnreadAt(*return_pc, FlagsPath::Straight));
-    };
-    if (return_pc && FlagsReadAt(*return_pc)) {
-        return false;
-    }
-    if (boost::get<IR::Term::PopRSBHint>(&terminal)) {
-        return frame_restored && conf.flags_undefined_across_calls;
-    }
-    if (boost::get<IR::Term::FastDispatchHint>(&terminal)) {
-        return return_pc && conf.flags_undefined_across_calls;
-    }
-    if (const auto* t = boost::get<IR::Term::LinkBlock>(&terminal)) {
-        return at(t->next);
-    }
-    if (const auto* t = boost::get<IR::Term::LinkBlockFast>(&terminal)) {
-        return at(t->next);
-    }
-    if (const auto* t = boost::get<IR::Term::If>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, {}, frame_restored, true) && FlagsUnreadAfter(t->else_, {}, frame_restored, true);
-    }
-    if (const auto* t = boost::get<IR::Term::CheckBit>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, {}, frame_restored, true) && FlagsUnreadAfter(t->else_, {}, frame_restored, true);
-    }
-    return false;
 }
 
 static bool CondHolds(IR::Cond cond, u32 nzcv) {
@@ -3941,29 +3911,131 @@ static std::optional<EmitContext::ConditionalCompare::Otherwise> OtherwiseFor(in
     return std::nullopt;
 }
 
-void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
-    std::vector<IR::Inst*> insts;
-    std::optional<u64> return_pc;
-    for (auto& inst : ctx.block) {
-        insts.push_back(&inst);
-        if (inst.GetOpcode() == IR::Opcode::PushRSB) {
-            return_pc = A64::LocationDescriptor{IR::LocationDescriptor{inst.GetArg(0).GetU64()}}.PC();
+// How to do the compare op again right before insts[end], if the guest's registers still have what it takes.
+static std::optional<A64EmitContext::Redo> FindRedo(const std::vector<IR::Inst*>& insts, const IR::Inst* op, size_t end) {
+    using Op = A64EmitContext::Redo::Op;
+    std::array<const IR::Inst*, 32> regs{}, vecs{};  // regs[31]: SP
+    for (size_t n = 0; n < end; n++) {
+        const IR::Inst* const i = insts[n];
+        const auto value = [&](size_t arg) { return i->GetArg(arg).IsImmediate() ? nullptr : i->GetArg(arg).GetInst(); };
+        switch (i->GetOpcode()) {
+        case IR::Opcode::A64GetW:
+        case IR::Opcode::A64GetX:
+            regs[static_cast<size_t>(i->GetArg(0).GetA64RegRef())] = i;
+            break;
+        case IR::Opcode::A64SetW:
+        case IR::Opcode::A64SetX:
+            regs[static_cast<size_t>(i->GetArg(0).GetA64RegRef())] = value(1);
+            break;
+        case IR::Opcode::A64GetSP:
+            regs[31] = i;
+            break;
+        case IR::Opcode::A64SetSP:
+            regs[31] = value(0);
+            break;
+        case IR::Opcode::A64GetS:
+        case IR::Opcode::A64GetD:
+        case IR::Opcode::A64GetQ:
+            vecs[static_cast<size_t>(i->GetArg(0).GetA64VecRef())] = i;
+            break;
+        case IR::Opcode::A64SetS:
+        case IR::Opcode::A64SetD:
+        case IR::Opcode::A64SetQ:
+            vecs[static_cast<size_t>(i->GetArg(0).GetA64VecRef())] = value(1);
+            break;
+        default:
+            break;
         }
     }
-    // the block's guest code has an ldp x29, x30, [sp...] (FlagsUnreadAt)
-    const auto restores_frame = [&] {
-        if (!conf.flags_look_ahead) {
-            return false;  // nobody asks, and no guest code is read here (UserConfig::flags_look_ahead)
-        }
-        for (u64 pc = ctx.Location().PC(), end = A64::LocationDescriptor{ctx.block.EndLocation()}.PC(); pc < end; pc += 4) {
-            if (const auto word = conf.callbacks->MemoryReadCode(pc); word && (*word & 0x7E40'7FFF) == 0x2840'7BFD) {
-                return true;
-            }
-        }
-        return false;
+    const auto in = [](const auto& file, const IR::Inst* v) -> int {
+        const auto it = std::find(file.begin(), file.end(), v);
+        return it == file.end() ? -1 : static_cast<int>(it - file.begin());
     };
-    std::optional<bool> unread_after;
+    // Register or immediate; false: neither
+    const auto operand = [&](const IR::Value& v, bool wide, int& reg, s32& imm) {
+        if (v.IsImmediate()) {
+            const u64 value = v.GetImmediateAsU64();
+            reg = -1;
+            imm = static_cast<s32>(value);
+            return !wide || static_cast<u64>(static_cast<s64>(imm)) == value;
+        }
+        reg = in(regs, v.GetInst());
+        if (reg < 0 && v.GetInst()->GetOpcode() == IR::Opcode::LeastSignificantWord && !v.GetInst()->GetArg(0).IsImmediate()) {
+            reg = in(regs, v.GetInst()->GetArg(0).GetInst());
+        }
+        return reg >= 0;
+    };
 
+    A64EmitContext::Redo redo{};
+    switch (op->GetOpcode()) {
+    case IR::Opcode::FPCompare64:
+        redo.wide = true;
+        [[fallthrough]];
+    case IR::Opcode::FPCompare32: {
+        redo.op = Op::Fp;
+        const auto fp = [&](const IR::Value& v, int& reg) {
+            reg = -1;
+            if (v.IsImmediate()) {
+                return v.GetImmediateAsU64() == 0;
+            }
+            // A scalar comes from a vector register's lowest element, or went into one that is zero above it
+            const IR::Inst* const i = v.GetInst();
+            const auto element = redo.wide ? IR::Opcode::VectorGetElement64 : IR::Opcode::VectorGetElement32;
+            const auto extended = redo.wide ? IR::Opcode::ZeroExtendLongToQuad : IR::Opcode::ZeroExtendWordToLong;
+            if (i->GetOpcode() == element && !i->GetArg(0).IsImmediate() && i->GetArg(1).IsZero()) {
+                reg = in(vecs, i->GetArg(0).GetInst());
+            }
+            for (size_t r = 0; r < vecs.size() && reg < 0; r++) {
+                const IR::Inst* w = vecs[r];
+                if (!redo.wide && w && w->GetOpcode() == IR::Opcode::ZeroExtendLongToQuad && !w->GetArg(0).IsImmediate()) {
+                    w = w->GetArg(0).GetInst();
+                }
+                if (w && w->GetOpcode() == extended && !w->GetArg(0).IsImmediate() && w->GetArg(0).GetInst() == i) {
+                    reg = static_cast<int>(r);
+                }
+            }
+            return reg >= 0;
+        };
+        return fp(op->GetArg(0), redo.a) && fp(op->GetArg(1), redo.b) ? std::optional{redo} : std::nullopt;
+    }
+    case IR::Opcode::Sub64:
+    case IR::Opcode::Add64:
+        redo.wide = true;
+        [[fallthrough]];
+    case IR::Opcode::Sub32:
+    case IR::Opcode::Add32: {
+        const bool sub = op->GetOpcode() == IR::Opcode::Sub32 || op->GetOpcode() == IR::Opcode::Sub64;
+        redo.op = sub ? Op::Sub : Op::Add;
+        if (!op->GetArg(2).IsImmediate() || op->GetArg(2).GetU1() != sub || !operand(op->GetArg(1), redo.wide, redo.b, redo.imm_b)) {
+            return std::nullopt;
+        }
+        break;
+    }
+    case IR::Opcode::And64:
+        redo.wide = true;
+        [[fallthrough]];
+    case IR::Opcode::And32:
+        redo.op = Op::And;
+        if (in(regs, op) < 0 && !operand(op->GetArg(1), redo.wide, redo.b, redo.imm_b)) {
+            return std::nullopt;
+        }
+        break;
+    default:
+        return std::nullopt;
+    }
+    if (in(regs, op) >= 0) {
+        redo.from_result = true;
+        redo.a = in(regs, op);
+        return redo;
+    }
+    return operand(op->GetArg(0), redo.wide, redo.a, redo.imm_a) ? std::optional{redo} : std::nullopt;
+}
+
+void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx, const FlagsAhead& ahead) {
+    std::vector<IR::Inst*> insts;
+    for (auto& inst : ctx.block) {
+        insts.push_back(&inst);
+    }
     // What sets NZCV: insts[set] does, from insts[first] on. A ccmp: its compare, and NZCV selected on the flags before it.
     struct Setter {
         size_t first, set;
@@ -3973,6 +4045,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
         IR::Cond cond = IR::Cond::AL;
         u32 nzcv = 0;
         EmitContext::ConditionalCompare::Otherwise otherwise{};
+        std::vector<A64EmitContext::ExitWithoutFlags> exits;
     };
     std::vector<Setter> setters;
     const auto subtracts = [](const IR::Inst* op) {
@@ -4029,10 +4102,34 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
         setters.push_back(s);
     }
 
+    const bool in_call = std::any_of(insts.begin(), insts.end(), [](const IR::Inst* i) { return i->GetOpcode() == IR::Opcode::PushRSB; });
+    // Whether the block may be left at an exit (before insts[at]) without the flags of s, as they can be stored later if need be
+    const auto may_leave_out = [&](Setter& s, const IR::Inst* exit, size_t at, bool held, std::initializer_list<const IR::Terminal*> targets) {
+        bool forward = true;
+        for (const IR::Terminal* t : targets) {
+            const auto* link = boost::get<IR::Term::LinkBlock>(t);
+            const auto* fast = boost::get<IR::Term::LinkBlockFast>(t);
+            if ((!link && !fast) || !ahead.UnreadAt(link ? link->next.Value() : fast->next.Value())) {
+                return false;
+            }
+            forward &= fast || IsForward(*link, ctx.Location());  // the others look for a halt, by a compare
+        }
+        const auto redo = s.ccmp ? std::nullopt : FindRedo(insts, s.fp ? s.from : s.from->GetArg(0).GetInst(), at);
+        if (!(held && forward) && !redo) {
+            return false;
+        }
+        if (s.ccmp && s.nzcv != 0 && s.nzcv != 2 && s.nzcv != 6) {
+            return false;  // the host flags don't have exactly these
+        }
+        s.exits.push_back({exit, HostFlags{}, held, redo});
+        return true;
+    };
+
     // The last one first: whether a ccmp's compare runs on the host flags decides if the setter before it has to store them. If
     // those are not there for it after all, it is translated as before, and all are looked at again.
     for (size_t k = setters.size(); k-- > 0;) {
         Setter& s = setters[k];
+        s.exits.clear();
         // The reads that find the host flags still there; any other makes the guest's flags needed.
         std::vector<IR::Cond> conds;
         bool held = true, needed = false, over = false, feeds_ccmp = false;
@@ -4055,14 +4152,20 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 conds.push_back(insts[m]->GetArg(0).GetCond());
                 break;
             case IR::Opcode::A64SideExitIf:
-                needed = !held || !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(1).GetU64()}}.PC(), FlagsPath::Branched);
+                needed = !held;
+                if (!needed) {
+                    const IR::Terminal target = IR::Term::LinkBlock{IR::LocationDescriptor{insts[m]->GetArg(1).GetU64()}};
+                    needed = !may_leave_out(s, insts[m], m, true, {&target});
+                }
                 conds.push_back(insts[m]->GetArg(0).GetCond());
                 held = false;  // Emit does not follow them past it
                 break;
-            case IR::Opcode::A64SideExitIfBit:
-                needed = !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}}.PC(), FlagsPath::Branched);
+            case IR::Opcode::A64SideExitIfBit: {
+                const IR::Terminal target = IR::Term::LinkBlock{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}};
+                needed = !may_leave_out(s, insts[m], m, false, {&target});
                 held = false;
                 break;
+            }
             case IR::Opcode::A64GetCFlag:
             case IR::Opcode::A64GetNZCVRaw:
             case IR::Opcode::A64CallSupervisor:
@@ -4078,15 +4181,17 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
             }
         }
         if (!needed && !over) {
-            if (const auto* t = boost::get<IR::Term::If>(&ctx.block.TerminalRef())) {
-                needed = !held;
+            const IR::Terminal& terminal = ctx.block.TerminalRef();
+            const size_t end = insts.size();
+            if (in_call) {
+                needed = true;
+            } else if (const auto* t = boost::get<IR::Term::If>(&terminal)) {
+                needed = !held || !may_leave_out(s, nullptr, end, true, {&t->then_, &t->else_});
                 conds.push_back(t->if_);
-            }
-            if (!needed) {
-                if (!unread_after) {
-                    unread_after = FlagsUnreadAfter(ctx.block.TerminalRef(), return_pc, restores_frame());
-                }
-                needed = !*unread_after;
+            } else if (const auto* t = boost::get<IR::Term::CheckBit>(&terminal)) {
+                needed = !may_leave_out(s, nullptr, end, false, {&t->then_, &t->else_});
+            } else {
+                needed = !may_leave_out(s, nullptr, end, held, {&terminal});
             }
         }
         const auto covers = [&](HostFlags kind) { return std::all_of(conds.begin(), conds.end(), [&](IR::Cond c) { return HostCC(c, kind) >= 0; }); };
@@ -4103,7 +4208,12 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                     reads.emplace_back(c, HostCC(c, s.kind));
                 }
                 const int cc = HostCC(s.cond, before);
-                if (const auto otherwise = cc >= 0 ? OtherwiseFor(cc, reads, s.nzcv) : std::nullopt) {
+                auto otherwise = cc >= 0 ? OtherwiseFor(cc, reads, s.nzcv) : std::nullopt;
+                if (otherwise && !s.exits.empty()) {  // exactly these flags
+                    using Otherwise = EmitContext::ConditionalCompare::Otherwise;
+                    otherwise = s.nzcv == 6 ? Otherwise::Equal : s.nzcv == 2 ? Otherwise::Above : Otherwise::Below;
+                }
+                if (otherwise) {
                     s.otherwise = *otherwise;
                     s.flags_only = true;
                 }
@@ -4132,6 +4242,10 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
                 insts[gone]->Invalidate();
                 ctx.block.Instructions().erase(insts[gone]);
             }
+        }
+        for (auto exit : s.exits) {
+            exit.kind = s.kind;
+            ctx.exits_without_flags.push_back(exit);
         }
         ctx.flags_only.emplace_back(from, s.kind);
         ctx.flags_only.emplace_back(insts[s.set], s.kind);
@@ -4181,11 +4295,16 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
         }
     } else if (code.HostCallStack()) {
         const auto full = std::make_shared<Xbyak::Label>(), again = std::make_shared<Xbyak::Label>();
+        const auto without_flags = exit_without_flags;
+        if (exit_without_flags) {
+            exit_without_flags->in_host = false;  // the cmp below
+        }
         code.L(*again);
         code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);
         EmitRel32Link(3, terminal.next);  // jae
         code.jmp(*full, code.T_NEAR);
         EmitNoRoom(full, again, terminal.next);
+        exit_without_flags = without_flags;  // the other side of a branch
         return;
     } else {
         code.cmp(dword[r15 + JSO(halt_reason)], 0);
@@ -4418,6 +4537,7 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
 
 void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     EmitX64::Unpatch(location);
+    EmitX64::Unpatch(WithoutFlags(location));
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
         auto& entry = *FastDispatchSlot(location.Value());
