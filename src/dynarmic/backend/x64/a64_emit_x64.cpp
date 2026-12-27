@@ -558,6 +558,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead&
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
     }
+    for (auto& tail : terminal_tail) {
+        tail();
+        code.int3();
+    }
+    terminal_tail.clear();
     if (!ctx.deferred_emits.empty()) {
         code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
     }
@@ -3008,6 +3013,10 @@ void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, const IR::Inst* inst, IR:
     host_zf_is_check_bit = false;
     host_cf_is_check_bit = false;
     exit_without_flags = ctx.ExitOf(inst);
+    if (exit_without_flags && exit_without_flags->stored_for) {
+        EmitStoreFlags(*exit_without_flags);
+        exit_without_flags.reset();
+    }
     EmitTerminal(IR::Term::LinkBlock{target}, ctx.Location().SetSingleStepping(false), false);
     exit_without_flags.reset();
 }
@@ -3743,6 +3752,7 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     const CodePtr site = code.getCurr();
     code.dd(0);
     if (exit_without_flags) {
+        ASSERT(!exit_without_flags->stored_for);  // whoever emits the ways out has seen to those that need the flags
         target = WithoutFlags(target);
     }
     if (op == kJmp) {
@@ -3774,6 +3784,7 @@ CodePtr A64EmitX64::LinkedTo(IR::LocationDescriptor target) const {
 }
 
 void A64EmitX64::EmitStoreFlags(const A64EmitContext::ExitWithoutFlags& e) {
+    ASSERT(e.in_host || e.redo);
     if (!e.in_host) {
         EmitRedo(*e.redo, e.kind);
     }
@@ -3861,6 +3872,46 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
     };
     const auto pc = [](const IR::LocationDescriptor& l) { return A64::LocationDescriptor{l}.PC(); };
     const auto to_then = forward(then_), to_else = forward(else_);
+    if (exit_without_flags && exit_without_flags->stored_for) {
+        // One of the two needs the flags. The other one comes last if it is the next code (JoinFinalJump). When it loops, nothing
+        // is in its way, and the store is behind the end of the block.
+        const u8 stored_for = std::exchange(exit_without_flags->stored_for, u8(0));
+        const auto without_flags = exit_without_flags;
+        const bool store_then = stored_for == 1;
+        const IR::Terminal &stored = store_then ? then_ : else_, &other = store_then ? else_ : then_;
+        const auto to_stored = store_then ? to_then : to_else, to_other = store_then ? to_else : to_then;
+        const int cc_other = store_then ? cc ^ 1 : cc;
+        const bool other_first = to_other && !(to_stored && pc(*to_other) < pc(*to_stored));
+        if (!to_other) {
+            const auto store = std::make_shared<Xbyak::Label>();
+            code.JCC(cc_other ^ 1, *store, code.T_NEAR);
+            exit_without_flags = without_flags;
+            EmitTerminal(other, initial_location, is_single_step);
+            terminal_tail.push_back([this, store, without_flags = *without_flags, stored, initial_location, is_single_step] {
+                code.L(*store);
+                exit_without_flags.reset();
+                EmitStoreFlags(without_flags);
+                EmitTerminal(stored, initial_location, is_single_step);
+                final_jump.reset();  // rarely run: not to be followed by its target
+            });
+            return;
+        }
+        Xbyak::Label pass;
+        if (other_first) {
+            EmitRel32Link(cc_other, *to_other);
+        } else {
+            code.JCC(cc_other, pass, code.T_NEAR);
+        }
+        EmitStoreFlags(*without_flags);
+        exit_without_flags.reset();
+        EmitTerminal(stored, initial_location, is_single_step);
+        if (!other_first) {
+            code.L(pass);
+            exit_without_flags = without_flags;
+            EmitTerminal(other, initial_location, is_single_step);
+        }
+        return;
+    }
     if (const auto to = to_then; to && !(to_else && pc(*to_then) < pc(*to_else))) {
         EmitRel32Link(cc, *to);
         EmitTerminal(else_, initial_location, is_single_step);
@@ -4109,16 +4160,24 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx, const FlagsAhead& ahead) {
     }
 
     const bool in_call = std::any_of(insts.begin(), insts.end(), [](const IR::Inst* i) { return i->GetOpcode() == IR::Opcode::PushRSB; });
-    // Whether the block may be left at an exit (before insts[at]) without the flags of s, as they can be stored later if need be
+    // Whether the block may be left at an exit (before insts[at]) without the flags of s, as they can be stored later if need be.
+    // Or on the way to a target that may read them, while the host flags still have them: nothing between the compare and the exit
+    // can fault then. After a fault the program goes on in another block, with the flags that are stored.
     const auto may_leave_out = [&](Setter& s, const IR::Inst* exit, size_t at, bool held, std::initializer_list<const IR::Terminal*> targets) {
         bool forward = true;
+        u8 stored_for = 0, bit = 1;
         for (const IR::Terminal* t : targets) {
             const auto* link = boost::get<IR::Term::LinkBlock>(t);
             const auto* fast = boost::get<IR::Term::LinkBlockFast>(t);
             if ((!link && !fast) || !ahead.UnreadAt(link ? link->next.Value() : fast->next.Value())) {
-                return false;
+                stored_for |= bit;
+            } else {
+                forward &= fast || IsForward(*link, ctx.Location());  // the others look for a halt, by a compare
             }
-            forward &= fast || IsForward(*link, ctx.Location());  // the others look for a halt, by a compare
+            bit <<= 1;
+        }
+        if (stored_for && (!conf.flags_look_ahead || !held || (!exit && stored_for == bit - 1))) {
+            return false;
         }
         const auto redo = s.ccmp ? std::nullopt : FindRedo(insts, s.fp ? s.from : s.from->GetArg(0).GetInst(), at);
         if (!(held && forward) && !redo) {
@@ -4127,7 +4186,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx, const FlagsAhead& ahead) {
         if (s.ccmp && s.nzcv != 0 && s.nzcv != 2 && s.nzcv != 6) {
             return false;  // the host flags don't have exactly these
         }
-        s.exits.push_back({exit, HostFlags{}, held, redo});
+        s.exits.push_back({exit, HostFlags{}, held, redo, stored_for});
         return true;
     };
 
@@ -4443,10 +4502,21 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor 
                 break;
             }
         }
-        Xbyak::Label pass = EmitCond(terminal.if_);
-        EmitTerminal(terminal.else_, initial_location, is_single_step);
+        Xbyak::Label pass = EmitCond(terminal.if_);  // more than one jump, but no change of the flags
+        const auto without_flags = exit_without_flags;
+        const auto side = [&](const IR::Terminal& t, u8 bit) {
+            exit_without_flags = without_flags;
+            if (without_flags && (without_flags->stored_for & bit)) {
+                EmitStoreFlags(*without_flags);
+                exit_without_flags.reset();
+            } else if (without_flags) {
+                exit_without_flags->stored_for = 0;
+            }
+            EmitTerminal(t, initial_location, is_single_step);
+        };
+        side(terminal.else_, 2);
         code.L(pass);
-        EmitTerminal(terminal.then_, initial_location, is_single_step);
+        side(terminal.then_, 1);
         break;
     }
 }

@@ -80,6 +80,8 @@ struct A64EmitContext final : public EmitContext {
         HostFlags kind;
         bool in_host;  // the host flags have them still
         std::optional<Redo> redo;
+        // The targets that may read them (bit 0: a side exit's, or then_; bit 1: else_): the way there stores them, from the host flags
+        u8 stored_for = 0;
     };
     std::vector<ExitWithoutFlags> exits_without_flags;
     std::optional<ExitWithoutFlags> ExitOf(const IR::Inst* exit) const {
@@ -349,6 +351,7 @@ protected:
     std::optional<IR::LocationDescriptor> pending_call;
     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
     std::vector<std::function<void()>> terminal_links, terminal_cold;
+    std::vector<std::function<void()>> terminal_tail;  // what comes behind a block's end, in its hot code: links in it are saved with the block
     static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
     void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
     void EmitCallReturnSite(IR::LocationDescriptor next);
