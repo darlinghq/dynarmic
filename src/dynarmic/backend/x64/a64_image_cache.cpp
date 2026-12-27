@@ -34,7 +34,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '5'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '7'};
 
 struct Header {
     char magic[8];
@@ -1051,7 +1051,7 @@ void A64EmitX64::LinkRegionBlock(const LoadedRegion& r, size_t i, bool link) {
         const RegionLink* l = std::lower_bound(r.links, r.links + r.n_links, target, [](const RegionLink& x, u64 t) { return x.target < t; });
         for (; l != r.links + r.n_links && l->target == target; ++l) {
             const s64 stub = s64{l->site_off} + l->stub;
-            if (l->site_off + u64{4} > r.size || (l->site_off & 7) > 4 || stub < 0 || stub >= static_cast<s64>(r.size)) {
+            if (l->site_off + u64{4} > r.size || (l->site_off & 7) > 4 || stub < 0 || stub + 5 > static_cast<s64>(r.size)) {
                 continue;  // a damaged file
             }
             WriteRel32(reinterpret_cast<CodePtr>(r.base + l->site_off), to, l->stub);
@@ -1149,7 +1149,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '8'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '1', '0'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1418,7 +1418,9 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
                 UnlinkIn(slab.data(), l);
                 continue;
             }
-            const s32 rel32 = static_cast<s32>(s64{to->second->off} - (s64{l.site_off} + 4));
+            const u8* const site = slab.data() + l.site_off;
+            const u32 loads = LoopLoads(site, slab.data() + to->second->off, site + l.stub);
+            const s32 rel32 = static_cast<s32>(s64{to->second->off} + loads - (s64{l.site_off} + 4));
             std::memcpy(slab.data() + l.site_off, &rel32, sizeof rel32);
             out_links.push_back(l);
         }

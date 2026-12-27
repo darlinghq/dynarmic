@@ -139,6 +139,8 @@ public:
     /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
     void FreePinned(const Xbyak::Reg64& reg);
     void FreeAllPinned();
+    /// Takes loc from the registers that values go to and pins it. Before the first value
+    void Pin(HostLoc loc);
     bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
     /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
     /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.

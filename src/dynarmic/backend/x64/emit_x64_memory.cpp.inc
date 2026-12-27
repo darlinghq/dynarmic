@@ -53,7 +53,8 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
 
 // x86Sim: a folded access ([base + disp], EmitContext::folded_adds) faulted: its fallback reads the address from one
 // register. That is base, given back by folded_fixups after the call; or, when base is a guest register (pinned), another
-// one with the fallback for it, as the callback may show the guest its registers (a signal handler's, a crash report's).
+// one with the fallback for it, as the callback may show the guest its registers (a signal handler's, a crash report's). So
+// too a register that a loop may keep (FindLoopRegisters), where the access may load base itself.
 // Only folded accesses are fastmem sites with a displacement or an index (the others are [vaddr], or [r13 + vaddr] where
 // nothing is folded and there are no folded_fixups).
 void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
@@ -78,7 +79,7 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
         return;
     }
     int address_reg = reg;
-    if (IsPinnedHost(reg)) {
+    if (IsPinnedHost(reg) || IsLoopHost(reg)) {
         for (const auto* fallbacks : {&read_fallbacks, &write_fallbacks}) {
             for (const auto& [key, fn] : *fallbacks) {
                 if (mcl::bit_cast<u64>(fn) == fc.call_rip) {
