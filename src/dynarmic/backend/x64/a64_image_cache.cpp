@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1006,6 +1007,17 @@ size_t A64EmitX64::RegionBlockIndex(const LoadedRegion& r, u64 desc) {
     return r.n_blocks;
 }
 
+// The block whose code is at the offset
+std::optional<u64> A64EmitX64::RegionBlockAt(const LoadedRegion& r, u64 off) {
+    const auto offset = [&](u32 i) { return i < r.n_blocks ? u64{r.blocks[i].off} : 0; };  // the bound: a damaged file
+    const u32* const it = std::upper_bound(r.by_offset, r.by_offset + r.n_blocks, off, [&](u64 v, u32 i) { return v < offset(i); });
+    if (it == r.by_offset || it[-1] >= r.n_blocks) {
+        return std::nullopt;
+    }
+    const RegionBlock& b = r.blocks[it[-1]];
+    return off >= b.off && off - b.off < b.size ? std::optional<u64>{b.desc} : std::nullopt;
+}
+
 // The blocks that can be used now
 size_t A64EmitX64::ArmedBlocks(const LoadedRegion& r) {
     size_t n = 0;
@@ -1155,7 +1167,8 @@ struct RegionHeader {
     u64 pool_used;
     u64 guest_lo, guest_hi;
     u64 max_guest_bytes;
-    // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts.
+    // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts. Then
+    // the blocks' indices, sorted by offset.
     u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts;
     u64 header_hash;
 };
@@ -1415,6 +1428,9 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             return pa != pb ? pa < pb : a.desc < b.desc;
         };
         std::sort(blocks.begin(), blocks.end(), by_pc);
+        std::vector<u32> by_offset(blocks.size());
+        std::iota(by_offset.begin(), by_offset.end(), 0);
+        std::sort(by_offset.begin(), by_offset.end(), [&](u32 a, u32 b) { return blocks[a].off < blocks[b].off; });
         std::sort(out_links.begin(), out_links.end(), [](const RegionLink& a, const RegionLink& b) { return a.target != b.target ? a.target < b.target : a.site_off < b.site_off; });
         std::vector<FastmemTable::StaticEntry> fms;
         for (const auto& [c, e] : fm_sites) {
@@ -1448,6 +1464,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         put(fms.data(), fms.size() * sizeof(FastmemTable::StaticEntry));
         put(markers.data(), markers.size() * sizeof(LoadedMarker));
         put(restarts.data(), restarts.size() * sizeof(LoadedRestart));
+        put(by_offset.data(), by_offset.size() * sizeof(u32));
         put(code.GetConstantPoolData() + image_region_pool_off, pool_used);
 
         std::memcpy(hdr.magic, kRegionMagic, 8);
@@ -1505,7 +1522,7 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     }
     const u64 tables_size = hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink) + hdr.n_fm_classes * sizeof(FmClass) +
                             hdr.n_fastmem * sizeof(FastmemTable::StaticEntry) + hdr.n_markers * sizeof(LoadedMarker) +
-                            hdr.n_restarts * sizeof(LoadedRestart);
+                            hdr.n_restarts * sizeof(LoadedRestart) + hdr.n_blocks * sizeof(u32);
     if (hdr.code_file_off % kPage != 0 || hdr.code_file_off < sizeof hdr + tables_size + hdr.pool_used ||
         hdr.code_size == 0 || hdr.code_size > 0xFFFFFFFFu || hdr.code_file_off > file_size || hdr.code_size != file_size - hdr.code_file_off ||
         hdr.guest_lo >= hdr.guest_hi || hdr.max_guest_bytes == 0 || hdr.max_guest_bytes > 0xFFFFFFFFu) {
@@ -1598,6 +1615,8 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     t += hdr.n_markers * sizeof(LoadedMarker);
     region.restarts = reinterpret_cast<const LoadedRestart*>(t);
     region.n_restarts = static_cast<size_t>(hdr.n_restarts);
+    t += hdr.n_restarts * sizeof(LoadedRestart);
+    region.by_offset = reinterpret_cast<const u32*>(t);
     region.dropped.assign((region.n_blocks + 63) / 64, 0);
     region.closed.assign((region.n_blocks + 63) / 64, 0);
     region.armed = std::make_unique<ArmedRanges>();

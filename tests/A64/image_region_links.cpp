@@ -111,14 +111,15 @@ struct Process {
 using File = std::unique_ptr<std::FILE, int (*)(std::FILE*)>;
 using Result = std::array<u64, 5>;
 
-File MakeRegion() {
+File MakeRegion(const std::vector<u32>& program = kProgram, const std::vector<size_t>& starts = {std::begin(kStarts), std::end(kStarts)}) {
     File file{std::tmpfile(), &std::fclose};
     REQUIRE(file);
     Process builder;
+    builder.env.code = program;
     u64 area = 0, pool_begin = 0, pool_end = 0;
     A64::Jit::ImageAreaLayout(*builder.shared, area, pool_begin, pool_end);
     REQUIRE(A64::Jit::BeginImageRegion(*builder.shared, 0, 8 << 20, pool_begin, 0x10000));
-    for (const size_t start : kStarts) {
+    for (const size_t start : starts) {
         std::vector<u64> successors;
         REQUIRE(builder.jit->PretranslateCollect(kCode + start * 4, successors));
     }
@@ -134,28 +135,34 @@ void Load(Process& process, const File& file) {
 
 constexpr u64 At(size_t index) { return kCode + index * 4; }
 
-// KB of the mapped code that this process has a copy of
-size_t CopiedKB(const File& file) {
+struct Mapping {
+    u64 address = 0;
+    size_t copied_kb = 0;  // what this process has a copy of
+};
+
+Mapping MappedCode(const File& file) {
     struct stat st;
     REQUIRE(fstat(fileno(file.get()), &st) == 0);
     const File smaps{std::fopen("/proc/self/smaps", "r"), &std::fclose};
     REQUIRE(smaps);
     char line[1024];
-    bool ours = false, found = false;
-    size_t copied = 0;
+    bool ours = false;
+    Mapping mapping;
     while (std::fgets(line, sizeof line, smaps.get())) {
         unsigned long long lo, hi, offset, inode;
         char perms[8], device[16];
         size_t kb;
         if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu", &lo, &hi, perms, &offset, device, &inode) == 6) {
             ours = inode == st.st_ino && perms[2] == 'x';
-            found |= ours;
+            if (ours && mapping.address == 0) {
+                mapping.address = lo;
+            }
         } else if (ours && std::sscanf(line, "Anonymous: %zu kB", &kb) == 1) {
-            copied += kb;
+            mapping.copied_kb += kb;
         }
     }
-    REQUIRE(found);
-    return copied;
+    REQUIRE(mapping.address != 0);
+    return mapping;
 }
 
 }  // namespace
@@ -169,8 +176,36 @@ TEST_CASE("Image region: running its blocks copies no page of it", "[a64][image-
     for (size_t i = 0; i < 3; i++) {
         REQUIRE(process.Run() == Result{1, 1, 1, 1, 1});
     }
-    REQUIRE(CopiedKB(file) == 0);
+    REQUIRE(MappedCode(file).copied_kb == 0);
     REQUIRE(A64::Jit::ImageCacheGrowth(*process.shared) == 0);  // nothing was translated here
+}
+
+TEST_CASE("Image region: the block at a host address", "[a64][image-region]") {
+    const File file = MakeRegion();
+    Process process;
+    Load(process, file);
+    struct Block {  // the file's table of blocks, after its header
+        u64 desc;
+        u32 off, size, guest_bytes, writes_flags_first;
+    };
+    std::array<Block, kBlocks> blocks;
+    REQUIRE(pread(fileno(file.get()), blocks.data(), sizeof blocks, 8 + 16 + 20 * 8) == sizeof blocks);
+    const u64 code = MappedCode(file).address;
+    size_t found = 0;
+    for (u64 off = 0; off < 0x4000; off++) {
+        std::optional<u64> expected;
+        for (size_t i = 0; i < kBlocks; i++) {
+            if (off >= blocks[i].off && off < u64{blocks[i].off} + blocks[i].size) {
+                expected = kCode + kStarts[i] * 4;
+            }
+        }
+        found += expected.has_value();
+        if (const auto block = process.jit->GuestBlockAtHostAddress(code + off); block != expected) {
+            CAPTURE(off, block, expected);
+            FAIL("wrong block");
+        }
+    }
+    REQUIRE(found > 0);
 }
 
 TEST_CASE("Image region: each block's code changes", "[a64][image-region]") {
@@ -227,6 +262,63 @@ TEST_CASE("Image region: only a part of the guest code is mapped", "[a64][image-
     REQUIRE(blocks == kBlocks);
     REQUIRE(process.Run() == Result{1, 1, 1, 1, 1});
     REQUIRE(A64::Jit::ImageCacheGrowth(*process.shared) == 0);
+}
+
+// Eight ranges of mapped code are kept per file. More that lie apart are left out: their blocks are translated here. A
+// range that joins two others makes room.
+TEST_CASE("Image region: more separate ranges than are kept", "[a64][image-region]") {
+    constexpr size_t kSteps = 21;
+    std::vector<u32> program;  // step i: add xi, xi, #1; b step i + 1
+    std::vector<size_t> starts;
+    for (size_t i = 0; i < kSteps; i++) {
+        starts.push_back(program.size());
+        program.insert(program.end(), {Add(static_cast<u32>(i), 1), 0x14000001});
+    }
+    starts.push_back(program.size());
+    program.push_back(0xD4000001);
+    const File file = MakeRegion(program, starts);
+
+    for (const bool runs_between : {false, true}) {
+        CAPTURE(runs_between);
+        Process process;
+        process.env.code = program;
+        REQUIRE(A64::Jit::LoadImageRegion(*process.shared, fileno(file.get()), 0, kKey, 1) == starts.size());
+        std::vector<u64> expected(kSteps, 1);
+        for (size_t i = 1; i < kSteps; i += 2) {  // the odd steps are something else at first
+            process.env.code[2 * i] = Add(static_cast<u32>(i), 7);
+            expected[i] = 7;
+        }
+        const auto map = [&](size_t step) { return A64::Jit::ActivateCachedRange(*process.shared, At(2 * step), At(2 * step + 2)); };
+        const auto check = [&] {
+            process.Run();
+            for (size_t i = 0; i < kSteps; i++) {
+                CAPTURE(i);
+                REQUIRE(process.jit->GetRegister(i) == expected[i]);
+            }
+        };
+        for (size_t i = 0; i < kSteps; i += 2) {
+            REQUIRE(map(i) == (i < (runs_between ? 1 : 16) ? 1 : 0));
+            if (runs_between) {
+                check();
+            }
+        }
+        // Step 1 becomes what the file has: with it, steps 0 to 2 are one range. A step that has run by now is a block of
+        // the process's own and stays one.
+        process.env.code[2] = Add(1, 1);
+        A64::Jit::InvalidateCacheRange(*process.shared, At(2), 8);
+        expected[1] = 1;
+        REQUIRE(map(1) == (runs_between ? 0 : 1));
+        REQUIRE(map(16) == (runs_between ? 0 : 1));
+        REQUIRE(map(18) == 0);
+        check();
+        // A step in the joined range and one in a range of its own change
+        for (const size_t i : {2, 16, 18}) {
+            process.env.code[2 * i] = Add(static_cast<u32>(i), 5);
+            A64::Jit::InvalidateCacheRange(*process.shared, At(2 * i), 4);
+            expected[i] = 5;
+            check();
+        }
+    }
 }
 
 TEST_CASE("Image region: blocks are discarded", "[a64][image-region]") {
@@ -327,7 +419,7 @@ TEST_CASE("Image region: a forked child replaces a block", "[a64][image-region]"
         REQUIRE(waitpid(child, &status, 0) == child);
         REQUIRE(status == 0);
         REQUIRE(process.Run() == Result{1, 1, 1, 1, 1});
-        REQUIRE(CopiedKB(file) == 0);
+        REQUIRE(MappedCode(file).copied_kb == 0);
     }
 }
 

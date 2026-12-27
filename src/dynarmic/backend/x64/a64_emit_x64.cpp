@@ -210,12 +210,7 @@ std::optional<u64> A64EmitX64::BlockContaining(u64 rip) {
         }
     }
     if (const LoadedRegion* const r = RegionAt(rip)) {
-        for (size_t i = 0; i < r->n_blocks; i++) {
-            if (rip - r->base >= r->blocks[i].off && rip - r->base < u64(r->blocks[i].off) + r->blocks[i].size) {
-                return r->blocks[i].desc;
-            }
-        }
-        return std::nullopt;
+        return RegionBlockAt(*r, rip - r->base);
     }
     if (static_image.active && rip >= reinterpret_cast<u64>(static_image.code_begin)) {
         return StaticImageBlockAt(rip - reinterpret_cast<u64>(static_image.code_begin));

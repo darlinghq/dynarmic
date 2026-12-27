@@ -472,8 +472,8 @@ protected:
     // processes until one is written), its tables are read from the file where they are mapped, sorted, when they
     // are needed. Offsets are from base.
     struct ArmedRanges {
-        // A range only grows, or becomes empty when another one has grown over it, so a reader that sees half of a change
-        // finds less than there is.
+        // Changed under the emitter's lock, and what runs is decided under it. CachedBlockWaiting reads without the lock,
+        // for a hint only: it can miss a new range, or see the end of one with the start of an older one in its place.
         struct Range {
             std::atomic<u64> lo{0}, hi{0};
         };
@@ -489,6 +489,7 @@ protected:
         u32 max_guest_bytes;
         const RegionBlock* blocks;  // sorted by guest PC
         size_t n_blocks;
+        const u32* by_offset;  // the blocks' indices, sorted by their places in the code
         // The jumps between these blocks, sorted by target. They are finished in the file, so nothing is written into the
         // code while the blocks are used, and its pages stay shared; and a block may run without having been looked up.
         // Only when a part of the region's guest code is mapped, the jumps to the blocks outside of it are taken back.
@@ -510,6 +511,7 @@ protected:
     const LoadedRegion* RegionAt(u64 rip) const;
     LoadedRegion* RegionForGuest(u64 pc);
     static size_t RegionBlockIndex(const LoadedRegion& r, u64 desc);  // n_blocks: none
+    static std::optional<u64> RegionBlockAt(const LoadedRegion& r, u64 off);
     static size_t ArmedBlocks(const LoadedRegion& r);
     void LinkRegionBlock(const LoadedRegion& r, size_t i, bool link);
     void DropRegionBlock(LoadedRegion& r, size_t i);
