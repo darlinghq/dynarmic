@@ -465,6 +465,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead&
             if (op == IR::Opcode::IsZero32 || op == IR::Opcode::IsZero64 || op == IR::Opcode::TestBit) {
                 check_bit_flag_only = ends_in_check_bit && inst->UseCount() == 1 && next != block.end() && std::next(next) == block.end() &&
                                       next->GetOpcode() == IR::Opcode::A64SetCheckBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+                // ... or a side exit of that bit is next
+                check_bit_flag_only |= !conf.very_verbose_debugging_output && inst->UseCount() == 1 && next != block.end() &&
+                                       next->GetOpcode() == IR::Opcode::A64SideExitIfBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
             } else if (op == IR::Opcode::A64SetCheckBit) {
                 check_bit_flag_only = ends_in_check_bit && (zf_after || cf_after) && next == block.end();
             } else {
@@ -473,10 +476,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead&
         }
         host_zf_is_check_bit = false;
         host_cf_is_check_bit = false;
-        // x86Sim: ... and a bit side exit of the IsZero right before it: ZF is the bit
-        side_exit_zf_is_bit = inst->GetOpcode() == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() &&
-                              prev_inst && inst->GetArg(0).GetInst() == prev_inst &&
-                              (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64);
+        // x86Sim: ... and a bit side exit of the IsZero / TestBit right before it: ZF / CF is the bit
+        side_exit_cc = 5;
+        if (op == IR::Opcode::A64SideExitIfBit && !inst->GetArg(0).IsImmediate() && prev_inst && inst->GetArg(0).GetInst() == prev_inst) {
+            if (prev_inst->GetOpcode() == IR::Opcode::IsZero32 || prev_inst->GetOpcode() == IR::Opcode::IsZero64) {
+                side_exit_cc = 4;
+            } else if (prev_inst->GetOpcode() == IR::Opcode::TestBit) {
+                side_exit_cc = 2;
+            }
+        }
 
         if (op == IR::Opcode::ZeroExtendWordToLong && inst->UseCount() == 1) {
             const auto next = std::next(iter);
@@ -3021,6 +3029,20 @@ void A64EmitX64::EmitSideExitLink(A64EmitContext& ctx, const IR::Inst* inst, IR:
     exit_without_flags.reset();
 }
 
+// A forward side exit that has no flags to store is one jcc to the target.
+bool A64EmitX64::SideExitIsOneJump(const A64EmitContext& ctx, const IR::Inst* inst, IR::LocationDescriptor target) const {
+    const auto without_flags = ctx.ExitOf(inst);
+    return code.HostCallStack() && !conf.enable_cycle_counting && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
+           IsForward(IR::Term::LinkBlock{target}, ctx.Location()) && !(without_flags && without_flags->stored_for);
+}
+
+void A64EmitX64::EmitSideExitJump(const A64EmitContext& ctx, const IR::Inst* inst, int cc, IR::LocationDescriptor target) {
+    host_flags_hold_nzcv = false;
+    exit_without_flags = ctx.ExitOf(inst);
+    EmitRel32Link(cc, target);
+    exit_without_flags.reset();
+}
+
 void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
@@ -3028,6 +3050,12 @@ void A64EmitX64::EmitA64SideExitIf(A64EmitContext& ctx, IR::Inst* inst) {
     ASSERT(cond != IR::Cond::AL && cond != IR::Cond::NV);
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);  // a mov at most: the host flags (host_flags_hold_nzcv) survive
     ASSERT(host_flags_hold_nzcv || !ctx.ExitOf(inst) || !ctx.ExitOf(inst)->in_host);
+    if (SideExitIsOneJump(ctx, inst, target)) {
+        if (const int cc = EmitHostCond(cond); cc < 16) {
+            EmitSideExitJump(ctx, inst, cc, target);
+            return;
+        }  // else two jumps after a floating-point compare; nothing is emitted yet
+    }
     // EQ/NE, CS/CC, ... GT/LE: the inverse condition is the pair's other half
     Xbyak::Label stay = EmitCond(static_cast<IR::Cond>(static_cast<int>(cond) ^ 1));
     EmitSideExitLink(ctx, inst, target);
@@ -3040,17 +3068,16 @@ void A64EmitX64::EmitA64SideExitIfBit(A64EmitContext& ctx, IR::Inst* inst) {
     const IR::LocationDescriptor target{args[2].GetImmediateU64()};
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg8 bit = ctx.reg_alloc.UseGpr(args[0]).cvt8();  // (movs at most: the flags survive)
-    Xbyak::Label stay;
-    // ZF = the bit when it comes from the IsZero right before (its test), else ZF = !bit
-    const bool zf_set_when_bit = side_exit_zf_is_bit;
-    if (!zf_set_when_bit) {
+    if (side_exit_cc == 5) {  // no flag is the bit
         code.test(bit, bit);
     }
-    if (when == zf_set_when_bit) {
-        code.jnz(stay, code.T_NEAR);  // bit == when <=> ZF == 1 here: stay when ZF == 0
-    } else {
-        code.jz(stay, code.T_NEAR);
+    const int cc = when ? side_exit_cc : side_exit_cc ^ 1;
+    if (SideExitIsOneJump(ctx, inst, target)) {
+        EmitSideExitJump(ctx, inst, cc, target);
+        return;
     }
+    Xbyak::Label stay;
+    code.JCC(cc ^ 1, stay, code.T_NEAR);
     EmitSideExitLink(ctx, inst, target);
     code.L(stay);
 }
