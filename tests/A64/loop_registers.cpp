@@ -343,6 +343,13 @@ File MakeRegion(const std::vector<u32>& code, Memory& memory) {
     return file;
 }
 
+// The blocks of the file are used from here on.
+void Load(Process& process, const File& file) {
+    const size_t blocks = A64::Jit::LoadImageRegion(*process.shared, fileno(file.get()), 0, kKey, 1);
+    REQUIRE(blocks > 0);
+    REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, kCode + process.env.code.size() * 4) == blocks);
+}
+
 }  // namespace
 
 TEST_CASE("Loop registers: random loops", "[a64][loop-registers]") {
@@ -404,7 +411,7 @@ TEST_CASE("Loop registers: a register is not read again", "[a64][loop-registers]
         o.keeps = keeps;
         Process process{kSum, memory, o};
         if (from == From::KeptInFile) {
-            REQUIRE(A64::Jit::LoadImageRegion(*process.shared, fileno(MakeRegion(kSum, memory).get()), 0, kKey, 1) > 0);
+            Load(process, MakeRegion(kSum, memory));
         }
         process.env.set_register = {4, 100};
         State start{};
@@ -413,6 +420,7 @@ TEST_CASE("Loop registers: a register is not read again", "[a64][loop-registers]
         start.regs[20] = memory.Address(memory.page);
         start.regs[23] = 6;  // (a block that faults more often is translated again)
         REQUIRE(process.Run(start).back().regs[5] == (keeps ? 6 : 600));
+        REQUIRE((A64::Jit::ImageCacheGrowth(*process.shared) == 0) == (from == From::KeptInFile));  // the file's block ran
     }
 }
 
@@ -426,13 +434,16 @@ TEST_CASE("Loop registers: blocks of an image region", "[a64][loop-registers]") 
         Options plain;
         plain.keeps = false;
         Process loaded{program.code, memory}, other{program.code, memory, plain};
-        REQUIRE(A64::Jit::LoadImageRegion(*loaded.shared, fileno(file.get()), 0, kKey, 1) > 0);
+        Load(loaded, file);
         for (int round = 0; round < 3; round++) {
             const State start = Start(random, memory);
             memory.Fill(seed);
             const auto a = loaded.Run(start);
             memory.Fill(seed);
             REQUIRE(a == other.Run(start));
+            if (round == 0 && loaded.env.calls == 0) {
+                REQUIRE(A64::Jit::ImageCacheGrowth(*loaded.shared) == 0);  // nothing was translated here
+            }
             if (round == 1) {  // the loop is translated again, with other loads
                 A64::Jit::InvalidateCacheRange(*loaded.shared, kCode, 4);
             }
