@@ -7,7 +7,9 @@
 
 #include <array>
 #include <cstdio>
+#include <functional>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -450,4 +452,72 @@ TEST_CASE("x86Sim: a block translated after much code without rarely run parts c
     const char* const path = "x86sim_codegen_cold.bin";
     CHECK(A64::Jit::SavePersistentCache(*phone.shared, path, uuid, 1, kCode, kCode + code.size() * 4) > 0);
     std::remove(path);
+}
+
+// The way out is taken by the right values, with the guest's flags and registers right on both sides: before it is linked, and after.
+TEST_CASE("x86Sim: every condition of an exit in the middle of a block", "[a64][x86sim]") {
+    Phone phone;
+    struct Case {
+        u64 pc;
+        u32 reg;  // the one looked at; 32: the flags
+        std::function<bool(u64)> taken;
+    };
+    std::vector<Case> cases;
+    auto& code = phone.env.code;
+    const auto add = [&](u32 exit, u32 reg, std::function<bool(u64)> taken) {
+        cases.push_back({kCode + code.size() * 4, reg, std::move(taken)});
+        code.insert(code.end(), {0xEB0600BF,     // cmp x5, x6
+                                 0x8B0C016A,     // add x10, x11, x12
+                                 exit | 5 << 5,  // +20
+                                 0x9100054A,     // add x10, x10, #1
+                                 0xD53B4204,     // mrs x4, nzcv
+                                 kCmpX5X5, kSvc,
+                                 0xD53B4204,  // mrs x4, nzcv
+                                 0x9100094A,  // add x10, x10, #2
+                                 kCmpX5X5, kSvc});
+    };
+    for (const u32 reg : {0u, 9u, 10u, 31u}) {  // pinned, in memory, just computed, zero
+        for (const bool wide : {false, true}) {
+            const u32 size = wide ? 0x80000000 : 0;
+            const auto zero = [wide](u64 x) { return (wide ? x : static_cast<u32>(x)) == 0; };
+            add(0x34000000 | size | reg, reg, zero);                                // cbz
+            add(0x35000000 | size | reg, reg, [zero](u64 x) { return !zero(x); });  // cbnz
+        }
+        for (const u32 bit : {0u, 7u, 31u, 32u, 63u}) {
+            const u32 encoded = (bit >> 5) << 31 | (bit & 31) << 19 | reg;
+            add(0x36000000 | encoded, reg, [bit](u64 x) { return (x >> bit & 1) == 0; });  // tbz
+            add(0x37000000 | encoded, reg, [bit](u64 x) { return (x >> bit & 1) != 0; });  // tbnz
+        }
+    }
+    for (u32 cond = 0; cond < 14; cond++) {
+        add(0x54000000 | cond, 32, [cond](u64 flags) { return Holds(cond, static_cast<u32>(flags)); });
+    }
+    phone.conf.max_side_exits = 3;
+    phone.conf.side_exits_forward_only = true;
+    phone.Start();
+
+    constexpr u64 min = u64(1) << 63;
+    static constexpr std::array<u64, 9> values{0, 1, 0x80, 0x80000000, 0x100000000, min, ~u64(0), ~u64(0x80), 0xFFFFFFFF00000000};
+    static constexpr std::array<std::pair<u64, u64>, 5> compared{{{1, 2}, {2, 2}, {3, 2}, {min, 1}, {1, min}}};
+    size_t wrong = 0;
+    for (int run = 0; run < 2; run++) {
+        for (const Case& c : cases) {
+            for (const u64 value : values) {
+                for (const auto& [a, b] : compared) {
+                    phone.jit->SetRegister(5, a);
+                    phone.jit->SetRegister(6, b);
+                    phone.jit->SetRegister(11, value);
+                    phone.jit->SetRegister(12, 0);
+                    if (c.reg < 31 && c.reg != 10) {
+                        phone.jit->SetRegister(c.reg, value);
+                    }
+                    phone.Run(c.pc);
+                    const u32 flags = Compare(a, b);
+                    const bool taken = c.taken(c.reg == 32 ? flags : c.reg == 31 ? 0 : value);
+                    wrong += phone.jit->GetRegister(10) != value + (taken ? 2 : 1) || phone.jit->GetRegister(4) != u64(flags) << 28;
+                }
+            }
+        }
+    }
+    CHECK(wrong == 0);
 }

@@ -467,7 +467,7 @@ protected:
 public:
     /// x86Sim: the location descriptor of the block (dynamic or static image) whose code contains host address rip.
     std::optional<u64> BlockContaining(u64 rip);
-    u64* shared_invalidate_gen = nullptr;  // SharedCode::invalidate_gen (bumped when a block is retranslated checked)
+    std::atomic<u64>* shared_invalidate_gen = nullptr;  // SharedCode::invalidate_gen (bumped when a block is retranslated checked)
 protected:
     std::vector<FastmemTable::StaticEntry> static_fm_own;  // static fastmem sites when the index file is not mapped
     void PublishStaticIndex(const std::string& idx_path, std::vector<FastmemTable::StaticEntry> fm, std::vector<u64> cbs, bool complete);
@@ -637,7 +637,9 @@ protected:
     // Terminal instruction emitters
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
     void EmitSideExitLink(A64EmitContext& ctx, const IR::Inst* inst, IR::LocationDescriptor target);
-    bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
+    bool SideExitIsOneJump(const A64EmitContext& ctx, const IR::Inst* inst, IR::LocationDescriptor target) const;
+    void EmitSideExitJump(const A64EmitContext& ctx, const IR::Inst* inst, int cc, IR::LocationDescriptor target);
+    int side_exit_cc = 5;  // the host condition of the side exit's bit: ZF, CF as the IsZero, TestBit right before left it, or NZ
     void EmitTerminalImpl(IR::Term::Interpret terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::ReturnToDispatch terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
