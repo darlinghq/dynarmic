@@ -773,14 +773,15 @@ TEST_CASE("Flags ahead: one side of an exit reads the flags, saved blocks", "[a6
     REQUIRE(A64::Jit::ActivateCachedRange(*ahead.shared, kCode, end) == 3);
     const auto check = [&](bool reads) {
         const State expected = steps.Run(OneSidedProgram::kPC, start, true);
-        bool right = true;
-        for (int n = 0; n < 3; n++) {
+        std::array<bool, 3> right;
+        for (bool& r : right) {
             REQUIRE(ahead.Run(OneSidedProgram::kPC, start) == expected);
             REQUIRE(ahead.SawTheSame(steps));
-            right = ahead.seen.back().pstate == steps.seen.back().pstate;
-            REQUIRE((right || !reads));
+            r = ahead.seen.back().pstate == steps.seen.back().pstate;
+            REQUIRE((r || !reads));
         }
-        return right;
+        // The fault of the first run has its block translated again. The file's jumps to it use the dispatcher from then on.
+        return from_region ? right.front() : right.back();
     };
     REQUIRE(check(taken == taken_reads) == (taken == taken_reads || !OneSidedProgram::LeavesOut(c, taken_reads, ends_block, backward)));
     ahead.env.code = steps.env.code = changed.code;

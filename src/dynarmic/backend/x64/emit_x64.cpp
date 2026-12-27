@@ -733,6 +733,7 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
     for (const auto& descriptor : locations) {
         const auto it = block_descriptors.find(descriptor);
         bool known = it != block_descriptors.end();
+        known |= DropLoadedBlock(descriptor);
         if (static_image.active) {
             const size_t i = static_image.Index(descriptor.Value());
             if (i < static_image.n_blocks && !static_image.Dead(i)) {

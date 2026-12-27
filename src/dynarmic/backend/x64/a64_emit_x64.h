@@ -158,7 +158,7 @@ public:
     /// Whether a loaded block for location waits for its first lookup (a hint without the lock: ActivateCachedBlock
     /// decides)
     bool CachedBlockWaiting(IR::LocationDescriptor location) const;
-    void DiscardCachedRange(u64 lo, u64 hi);
+    bool DiscardCachedRange(u64 lo, u64 hi);
     /// Image regions (Jit::BeginImageRegion and friends): code at a fixed offset of the image area, saved and loaded
     /// on its own, with its constants in a slice of the constant pool.
     bool BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off, u64 pool_size);
@@ -474,6 +474,17 @@ protected:
     // A loaded image region: its code is mapped from the file (pages are read when they run, and shared with other
     // processes until one is written), its tables are read from the file where they are mapped, sorted, when they
     // are needed. Offsets are from base.
+    struct ArmedRanges {
+        // Changed under the emitter's lock, and what runs is decided under it. CachedBlockWaiting reads without the lock,
+        // for a hint only: it can miss a new range, or see the end of one with the start of an older one in its place.
+        struct Range {
+            std::atomic<u64> lo{0}, hi{0};
+        };
+        std::array<Range, 8> ranges;
+        bool Cover(u64 lo, u64 hi) const;
+        bool Empty() const;
+        void Add(u64 lo, u64 hi);
+    };
     struct LoadedRegion {
         u64 base, size, mapped;
         u64 pool_off, pool_size;
@@ -481,20 +492,33 @@ protected:
         u32 max_guest_bytes;
         const RegionBlock* blocks;  // sorted by guest PC
         size_t n_blocks;
-        const RegionLink* links;  // sorted by site
+        const u32* by_offset;  // the blocks' indices, sorted by their places in the code
+        // The jumps between these blocks, sorted by target. They are finished in the file, so nothing is written into the
+        // code while the blocks are used, and its pages stay shared; and a block may run without having been looked up.
+        // Only when a part of the region's guest code is mapped, the jumps to the blocks outside of it are taken back.
+        const RegionLink* links;
         size_t n_links;
         const LoadedMarker* markers;  // sorted by site
         size_t n_markers;
         const LoadedRestart* restarts;  // sorted by site
         size_t n_restarts;
-        std::vector<u8> state;  // CachedBlock::State of each block
-        void* tables;           // mapping of the file's tables
+        StaticImage::ZeroBits dropped;          // blocks that are not used any more: no jump leads to them
+        StaticImage::ZeroBits closed;           // blocks whose code is not mapped while that of others is: no jump either
+        size_t n_dropped, n_closed;
+        std::unique_ptr<ArmedRanges> armed;     // the guest code that is mapped (threads read it without the lock)
+        void* tables;                           // mapping of the file's tables
         size_t tables_size;
     };
     std::vector<LoadedRegion> loaded_regions;  // sorted by base
     std::vector<std::pair<u64, size_t>> regions_by_guest;  // (guest_lo, index into loaded_regions), sorted
     const LoadedRegion* RegionAt(u64 rip) const;
     LoadedRegion* RegionForGuest(u64 pc);
+    static size_t RegionBlockIndex(const LoadedRegion& r, u64 desc);  // n_blocks: none
+    static std::optional<u64> RegionBlockAt(const LoadedRegion& r, u64 off);
+    static size_t ArmedBlocks(const LoadedRegion& r);
+    void LinkRegionBlock(const LoadedRegion& r, size_t i, bool link);
+    void DropRegionBlock(LoadedRegion& r, size_t i);
+    bool DropLoadedBlock(IR::LocationDescriptor location) override;
     CodePtr ActivateRegionBlock(IR::LocationDescriptor location, u64 pc);
     bool InImageRegion(u64 desc);
     void UnloadImageRegions();
@@ -534,18 +558,20 @@ protected:
     std::vector<CachedBlock> cached_blocks;
     std::vector<CachedLink> cached_links;
     u32 cached_max_guest_bytes = 0;
-    size_t cached_armed = 0;
+    size_t cached_armed = 0;           // of cached_blocks
+    bool region_blocks_armed = false;  // any, of any region
     u64 image_cache_growth = 0;
     u64 image_cache_end = 0;  // where the code of the last load or save ends
     void ClearImageCache();
-    void DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered);
+    bool DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered);
     // The tables of the loaded blocks, for CachedBlockWaiting
     struct CachedIndex {
         struct Region {
             u64 guest_lo, guest_hi;
             const RegionBlock* blocks;
             size_t n_blocks;
-            const u8* state;
+            const u64* dropped;
+            const ArmedRanges* armed;
         };
         std::vector<Region> regions;  // sorted by guest_lo
         const CachedBlock* blocks = nullptr;
