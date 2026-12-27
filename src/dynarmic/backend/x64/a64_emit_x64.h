@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdio>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <map>
@@ -305,6 +306,29 @@ protected:
     bool IsPinnedHost(int host) const {
         return std::any_of(conf.pinned_regs.begin(), conf.pinned_regs.end(), [&](int guest) { return guest >= 0 && PinnedHost(guest)->getIdx() == host; });
     }
+    // The guest registers that the block being emitted reads and that it keeps in host registers from round to round, because
+    // it jumps to its own start. Every write goes to the JitState too: whatever leaves the block or looks at the guest's
+    // registers finds them there. The loads are at the block's start, and only its own jump goes past them (LoopLoads).
+    static constexpr std::array<int, 4> kLoopHosts{8, 9, 10, 11};  // (no operation asks for one of these)
+    std::array<int, 4> loop_regs{-1, -1, -1, -1};
+    const u8* loop_entry = nullptr;
+    u32 loop_loads = 0;
+    void FindLoopRegisters(A64EmitContext& ctx);
+    std::optional<Xbyak::Reg64> LoopHost(int guest) const {
+        for (size_t i = 0; i < loop_regs.size(); i++) {
+            if (loop_regs[i] == guest) {
+                return Xbyak::Reg64{kLoopHosts[i]};
+            }
+        }
+        return std::nullopt;
+    }
+    std::optional<Xbyak::Reg64> KeptHost(int guest) const {
+        const auto p = PinnedHost(guest);
+        return p ? p : LoopHost(guest);
+    }
+    static bool IsLoopHost(int host) { return std::find(kLoopHosts.begin(), kLoopHosts.end(), host) != kLoopHosts.end(); }
+    // Set of a guest register that LoopHost gives
+    void EmitSetLoopRegister(A64EmitContext& ctx, const Xbyak::Reg64& host, int guest, IR::Inst* inst, size_t arg, bool wide);
     void EmitPinnedStore();
     void EmitPinnedLoad();
     // around a memory callback in a fastmem fallback (UserConfig::memory_callbacks_access_registers)

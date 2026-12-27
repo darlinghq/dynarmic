@@ -403,6 +403,11 @@ Xbyak::Reg64 RegAlloc::ResultGpr() {
     return ScratchGpr();
 }
 
+void RegAlloc::Pin(HostLoc loc) {
+    std::erase(gpr_order, loc);
+    pinned.push_back(loc);
+}
+
 void RegAlloc::FreeAllPinned() {
     for (const HostLoc loc : pinned) {
         FreePinned(HostLocToReg64(loc));

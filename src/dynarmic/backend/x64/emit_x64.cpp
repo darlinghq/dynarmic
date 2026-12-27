@@ -307,10 +307,25 @@ void EmitX64::StaticImage::KillAll() {
     all_dead = true;
 }
 
+u32 EmitX64::LoopLoads(const u8* site, const u8* target, const u8* stub) {
+    // Only a near jae backwards (LinkBlock) can be one, so the stub, in a page for rarely run code, is not read for others.
+    if (target >= site || site - target >= (1 << 23) || site[-2] != 0x0F || site[-1] != 0x83 || stub[0] != kLoopMark) {
+        return 0;
+    }
+    u32 mark;
+    std::memcpy(&mark, stub + 1, 4);
+    // Another block that took this one's place has loads of its own.
+    return mark >> 8 == static_cast<u32>(site - target) ? mark & 0xFF : 0;
+}
+
 void EmitX64::WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub) {
     const u8* const end = reinterpret_cast<const u8*>(site) + 4;
     if (!target_code_ptr || !BlockOfCode::InRel32Reach(end, target_code_ptr)) {
         target_code_ptr = reinterpret_cast<const u8*>(site) + stub;
+    } else {
+        const u8* const from = reinterpret_cast<const u8*>(site);
+        const u8* const to = reinterpret_cast<const u8*>(target_code_ptr);
+        target_code_ptr = to + LoopLoads(from, to, from + stub);
     }
     const s32 rel32 = static_cast<s32>(reinterpret_cast<const u8*>(target_code_ptr) - end);
     s32* const at = reinterpret_cast<s32*>(reinterpret_cast<u64>(site));

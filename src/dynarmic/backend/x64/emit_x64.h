@@ -571,6 +571,10 @@ protected:
     void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, s32 stub = 0);
     // x86Sim: links a REL32 site, or sends it to its stub (nullptr, or out of reach)
     static void WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub);
+    /// The bytes at the start of the block at target that the jump at site goes past: the loads of the registers that a block
+    /// keeps from round to round when it jumps to itself (A64EmitX64::FindLoopRegisters). Its stub says so.
+    static u32 LoopLoads(const u8* site, const u8* target, const u8* stub);
+    static constexpr u8 kLoopMark = 0xB9;  // mov ecx, distance from the block's start to the jump << 8 | length of the loads
 };
 
 }  // namespace Dynarmic::Backend::X64
