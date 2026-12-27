@@ -307,7 +307,9 @@ std::size_t Jit::ActivateCachedRange(SharedCode& shared, std::uint64_t lo, std::
 
 void Jit::DiscardCachedRange(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
     std::unique_lock lock{shared.mutex()};
-    shared.emitter.DiscardCachedRange(lo, hi);
+    if (shared.emitter.DiscardCachedRange(lo, hi)) {
+        ++shared.invalidate_gen;  // return predictions may point into the dropped code
+    }
 }
 
 void Jit::ImageAreaLayout(SharedCode& shared, std::uint64_t& area_size, std::uint64_t& pool_slice_begin, std::uint64_t& pool_end) {

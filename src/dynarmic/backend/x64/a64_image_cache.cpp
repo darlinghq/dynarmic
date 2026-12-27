@@ -211,7 +211,7 @@ void A64EmitX64::PublishCachedIndex() {
     index->regions.reserve(regions_by_guest.size());
     for (const auto& [guest_lo, i] : regions_by_guest) {
         const LoadedRegion& r = loaded_regions[i];
-        index->regions.push_back({r.guest_lo, r.guest_hi, r.blocks, r.n_blocks, r.state.data()});
+        index->regions.push_back({r.guest_lo, r.guest_hi, r.blocks, r.n_blocks, r.dropped.w, r.armed.get()});
     }
     index->blocks = cached_blocks.data();
     index->n_blocks = cached_blocks.size();
@@ -231,8 +231,11 @@ bool A64EmitX64::CachedBlockWaiting(IR::LocationDescriptor location) const {
         const RegionBlock* const end = region.blocks + region.n_blocks;
         const RegionBlock* b = std::lower_bound(region.blocks, end, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
         for (; b != end && RegionPC(*b) == pc; ++b) {
-            if (b->desc == location.Value() && __atomic_load_n(&region.state[b - region.blocks], __ATOMIC_RELAXED) == CachedBlock::Armed) {
-                return true;
+            if (b->desc == location.Value()) {
+                const size_t i = static_cast<size_t>(b - region.blocks);
+                if (!((__atomic_load_n(&region.dropped[i >> 6], __ATOMIC_RELAXED) >> (i & 63)) & 1) && region.armed->Cover(pc, pc + b->guest_bytes)) {
+                    return true;
+                }
             }
         }
     }
@@ -246,18 +249,29 @@ bool A64EmitX64::CachedBlockWaiting(IR::LocationDescriptor location) const {
     return false;
 }
 
-void A64EmitX64::DiscardCachedRange(u64 lo, u64 hi) {
-    DropCachedBlocks(lo, hi, false, nullptr);
+bool A64EmitX64::DiscardCachedRange(u64 lo, u64 hi) {
+    return DropCachedBlocks(lo, hi, false, nullptr);
 }
 
 // Loaded blocks whose code overlaps [lo, hi) are not registered on lookup any more. The registered ones, which are in
-// these tables and not in block_ranges, are added to registered (when given) for the caller to unregister.
-void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered) {
+// these tables and not in block_ranges, are added to registered (when given) for the caller to unregister. Returns whether
+// blocks that are not registered may have run too (LoadedRegion::links).
+bool A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered) {
     if (lo >= hi) {
-        return;
+        return false;
     }
+    bool may_have_run = false;
     for (auto& r : loaded_regions) {
         if (hi <= r.guest_lo || lo >= r.guest_hi) {
+            continue;
+        }
+        const bool unused = r.armed->Empty();
+        if (unused && armed_only) {
+            continue;
+        }
+        if (unused && lo <= r.guest_lo && hi >= r.guest_hi) {
+            std::memset(r.dropped.w, 0xFF, r.dropped.size() * sizeof(u64));
+            r.n_dropped = r.n_blocks;  // no block is left that could jump to another
             continue;
         }
         const u64 from = lo > r.max_guest_bytes ? lo - r.max_guest_bytes : 0;
@@ -266,20 +280,26 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
             if (RegionPC(*b) + b->guest_bytes <= lo) {
                 continue;
             }
-            u8& state = r.state[static_cast<size_t>(b - r.blocks)];
-            if (state == CachedBlock::Armed) {
-                __atomic_store_n(&state, CachedBlock::Dropped, __ATOMIC_RELAXED);
-                cached_armed--;
-            } else if (state == CachedBlock::Pending && !armed_only) {
-                state = CachedBlock::Dropped;
-            } else if (state == CachedBlock::Active && registered) {
-                state = CachedBlock::Dropped;
+            const size_t i = static_cast<size_t>(b - r.blocks);
+            if (r.dropped.Bit(i)) {
+                continue;
+            }
+            const bool armed = r.armed->Cover(RegionPC(*b), RegionPC(*b) + b->guest_bytes);
+            if (!armed && armed_only) {
+                continue;
+            }
+            if (block_descriptors.count(IR::LocationDescriptor{b->desc})) {
+                if (!registered) {
+                    continue;
+                }
                 registered->insert(IR::LocationDescriptor{b->desc});
             }
+            DropRegionBlock(r, i);
+            may_have_run |= armed;
         }
     }
     if (cached_blocks.empty()) {
-        return;
+        return may_have_run;
     }
     // A block [pc, pc + guest_bytes) overlaps [lo, hi) when pc < hi and pc + guest_bytes > lo.
     const u64 from = lo > cached_max_guest_bytes ? lo - cached_max_guest_bytes : 0;
@@ -298,6 +318,7 @@ void A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
             registered->insert(IR::LocationDescriptor{it->desc});
         }
     }
+    return may_have_run;
 }
 
 static bool InRanges(const std::vector<std::pair<u64, u64>>& ranges, u64 pc) {
@@ -858,15 +879,26 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
         if (hi <= r.guest_lo || lo >= r.guest_hi) {
             continue;
         }
-        const RegionBlock* b = std::lower_bound(r.blocks, r.blocks + r.n_blocks, lo, [](const RegionBlock& x, u64 pc) { return RegionPC(x) < pc; });
-        for (; b != r.blocks + r.n_blocks && RegionPC(*b) < hi; ++b) {
-            u8& state = r.state[static_cast<size_t>(b - r.blocks)];
-            if (state == CachedBlock::Pending && RegionPC(*b) + b->guest_bytes <= hi) {
-                __atomic_store_n(&state, CachedBlock::Armed, __ATOMIC_RELAXED);
-                armed++;
+        const size_t before = ArmedBlocks(r);
+        r.armed->Add(lo, hi);
+        const size_t now = ArmedBlocks(r);
+        armed += now - before;
+        if (now == r.n_blocks - r.n_dropped && r.n_closed == 0) {
+            continue;
+        }
+        for (size_t i = 0; i < r.n_blocks; i++) {
+            const RegionBlock& b = r.blocks[i];
+            const bool close = !r.armed->Cover(RegionPC(b), RegionPC(b) + b.guest_bytes);
+            if (r.dropped.Bit(i) || r.closed.Bit(i) == close) {
+                continue;
             }
+            r.closed.Flip(i);
+            r.n_closed += close ? 1 : size_t(-1);
+            LinkRegionBlock(r, i, !close);
         }
     }
+    region_blocks_armed |= armed != 0;
+    const size_t in_regions = armed;
     auto it = std::lower_bound(cached_blocks.begin(), cached_blocks.end(), lo, [](const CachedBlock& b, u64 pc) { return CachedPC(b) < pc; });
     for (; it != cached_blocks.end() && CachedPC(*it) < hi; ++it) {
         if (it->state == CachedBlock::Pending && CachedPC(*it) + it->guest_bytes <= hi) {
@@ -874,12 +906,12 @@ size_t A64EmitX64::ActivateCachedRange(u64 lo, u64 hi) {
             armed++;
         }
     }
-    cached_armed += armed;
+    cached_armed += armed - in_regions;
     return armed;
 }
 
 CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
-    if (cached_armed == 0) {
+    if (cached_armed == 0 && !region_blocks_armed) {
         return nullptr;
     }
     const u64 pc = A64::LocationDescriptor{location}.PC();
@@ -922,41 +954,143 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
     return ep;
 }
 
-// A block of a loaded image region, the first time it is looked up: like ActivateCachedBlock.
+bool A64EmitX64::ArmedRanges::Cover(u64 lo, u64 hi) const {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const Range& r) {
+        return r.lo.load(std::memory_order_relaxed) <= lo && hi <= r.hi.load(std::memory_order_relaxed);
+    });
+}
+
+bool A64EmitX64::ArmedRanges::Empty() const {
+    return std::all_of(ranges.begin(), ranges.end(), [](const Range& r) { return r.hi.load(std::memory_order_relaxed) == 0; });
+}
+
+// When there is no room for another range, it is left out: the blocks there are translated as if there were no file.
+void A64EmitX64::ArmedRanges::Add(u64 lo, u64 hi) {
+    constexpr auto relaxed = std::memory_order_relaxed;
+    Range* into = nullptr;
+    for (auto& r : ranges) {
+        const u64 r_lo = r.lo.load(relaxed), r_hi = r.hi.load(relaxed);
+        if (r_hi != 0 && r_lo <= hi && lo <= r_hi) {
+            lo = std::min(lo, r_lo);
+            hi = std::max(hi, r_hi);
+            into = into ? into : &r;
+        }
+    }
+    if (!into) {
+        const auto free = std::find_if(ranges.begin(), ranges.end(), [](const Range& r) { return r.hi.load(relaxed) == 0; });
+        if (free == ranges.end()) {
+            return;
+        }
+        free->lo.store(lo, relaxed);
+        free->hi.store(hi, std::memory_order_release);
+        return;
+    }
+    into->lo.store(lo, relaxed);
+    into->hi.store(hi, std::memory_order_release);
+    for (auto& r : ranges) {
+        if (&r != into && r.hi.load(relaxed) != 0 && lo <= r.lo.load(relaxed) && r.hi.load(relaxed) <= hi) {
+            r.hi.store(0, relaxed);
+        }
+    }
+}
+
+size_t A64EmitX64::RegionBlockIndex(const LoadedRegion& r, u64 desc) {
+    const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
+    const RegionBlock* const end = r.blocks + r.n_blocks;
+    const RegionBlock* b = std::lower_bound(r.blocks, end, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+    for (; b != end && RegionPC(*b) == pc; ++b) {
+        if (b->desc == desc) {
+            return static_cast<size_t>(b - r.blocks);
+        }
+    }
+    return r.n_blocks;
+}
+
+// The blocks that can be used now
+size_t A64EmitX64::ArmedBlocks(const LoadedRegion& r) {
+    size_t n = 0;
+    for (const auto& range : r.armed->ranges) {
+        const u64 lo = range.lo.load(std::memory_order_relaxed), hi = range.hi.load(std::memory_order_relaxed);
+        if (hi == 0) {
+            continue;
+        }
+        const auto at = [&](u64 pc) {
+            return std::lower_bound(r.blocks, r.blocks + r.n_blocks, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+        };
+        const RegionBlock *const first = at(lo), *last = at(hi);
+        // the ones that reach over the end
+        size_t over = 0;
+        for (const RegionBlock* b = last; b != first && hi - RegionPC(b[-1]) < r.max_guest_bytes; --b) {
+            over += RegionPC(b[-1]) + b[-1].guest_bytes > hi && !r.dropped.Bit(static_cast<size_t>(b - 1 - r.blocks));
+        }
+        for (const RegionBlock* b = first; r.n_dropped != 0 && b != last; ++b) {
+            over += r.dropped.Bit(static_cast<size_t>(b - r.blocks));
+        }
+        n += static_cast<size_t>(last - first) - over;
+    }
+    return n;
+}
+
+// The jumps of the file that lead to the block: finished, or to their stubs, which look the target up.
+void A64EmitX64::LinkRegionBlock(const LoadedRegion& r, size_t i, bool link) {
+    const IR::LocationDescriptor location{r.blocks[i].desc};
+    const CodePtr to = link ? reinterpret_cast<CodePtr>(r.base + r.blocks[i].off) : nullptr;
+    for (const u64 target : {location.Value(), WithoutFlags(location).Value()}) {
+        const RegionLink* l = std::lower_bound(r.links, r.links + r.n_links, target, [](const RegionLink& x, u64 t) { return x.target < t; });
+        for (; l != r.links + r.n_links && l->target == target; ++l) {
+            const s64 stub = s64{l->site_off} + l->stub;
+            if (l->site_off + u64{4} > r.size || (l->site_off & 7) > 4 || stub < 0 || stub >= static_cast<s64>(r.size)) {
+                continue;  // a damaged file
+            }
+            WriteRel32(reinterpret_cast<CodePtr>(r.base + l->site_off), to, l->stub);
+        }
+    }
+}
+
+void A64EmitX64::DropRegionBlock(LoadedRegion& r, size_t i) {
+    r.dropped.Flip(i);
+    r.n_dropped++;
+    if (r.closed.Bit(i)) {
+        r.closed.Flip(i);
+        r.n_closed--;
+        return;
+    }
+    LinkRegionBlock(r, i, false);
+}
+
+bool A64EmitX64::DropLoadedBlock(IR::LocationDescriptor location) {
+    LoadedRegion* const r = RegionForGuest(A64::LocationDescriptor{location}.PC());
+    if (!r) {
+        return false;
+    }
+    const size_t i = RegionBlockIndex(*r, location.Value());
+    if (i == r->n_blocks || r->dropped.Bit(i)) {
+        return false;
+    }
+    DropRegionBlock(*r, i);
+    return true;
+}
+
+// A block of a loaded image region, the first time it is looked up: like ActivateCachedBlock, but the file's own jumps
+// are finished, and those that lead out of it always go through the dispatcher, so that no page of it is written.
 CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc) {
     LoadedRegion* const r = RegionForGuest(pc);
     if (!r || block_descriptors.count(location)) {
         return nullptr;
     }
-    const RegionBlock* b = std::lower_bound(r->blocks, r->blocks + r->n_blocks, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
-    for (; b != r->blocks + r->n_blocks && RegionPC(*b) == pc && b->desc != location.Value(); ++b) {
-    }
-    if (b == r->blocks + r->n_blocks || b->desc != location.Value()) {
+    const size_t i = RegionBlockIndex(*r, location.Value());
+    if (i == r->n_blocks || r->dropped.Bit(i)) {
         return nullptr;
     }
-    u8& state = r->state[static_cast<size_t>(b - r->blocks)];
-    if (state != CachedBlock::Armed || b->size == 0 || b->guest_bytes == 0 || b->off > r->size || b->size > r->size - b->off) {
+    const RegionBlock* const b = &r->blocks[i];
+    if (!r->armed->Cover(pc, pc + b->guest_bytes) || b->size == 0 || b->guest_bytes == 0 || b->off > r->size || b->size > r->size - b->off) {
         return nullptr;
     }
-    __atomic_store_n(&state, CachedBlock::Active, __ATOMIC_RELAXED);
-    cached_armed--;
 
     const u64 ep_u = r->base + b->off;
     const CodePtr ep = reinterpret_cast<CodePtr>(ep_u);
     const CodePtr save_code_ptr = code.getCurr();
     code.EnableWriting();
-    const RegionLink* l = std::lower_bound(r->links, r->links + r->n_links, b->off, [](const RegionLink& x, u32 off) { return x.site_off < off; });
-    for (; l != r->links + r->n_links && l->site_off < u64(b->off) + b->size; ++l) {
-        if (l->site_off + u64{4} > u64(b->off) + b->size || (l->site_off & 7) > 4 || static_cast<u64>(s64{l->site_off} + l->stub) >= r->size) {
-            continue;
-        }
-        const IR::LocationDescriptor target{l->target};
-        CodePtr site = reinterpret_cast<CodePtr>(r->base + l->site_off);
-        patch_information.Add(target, PatchInformation::REL32, site, l->stub);
-        if (const CodePtr to = LinkedTo(target)) {
-            WriteRel32(site, to, l->stub);
-        }
-    }
     Patch(location, ep);
     if (b->writes_flags_first) {
         Patch(WithoutFlags(location), ep);
@@ -975,14 +1109,8 @@ bool A64EmitX64::InImageRegion(u64 desc) {
     if (!r) {
         return false;
     }
-    const RegionBlock* b = std::lower_bound(r->blocks, r->blocks + r->n_blocks, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
-    for (; b != r->blocks + r->n_blocks && RegionPC(*b) == pc; ++b) {
-        if (b->desc == desc) {
-            const u8 state = r->state[static_cast<size_t>(b - r->blocks)];
-            return state == CachedBlock::Armed || state == CachedBlock::Active;
-        }
-    }
-    return false;
+    const size_t i = RegionBlockIndex(*r, desc);
+    return i != r->n_blocks && !r->dropped.Bit(i) && r->armed->Cover(pc, pc + r->blocks[i].guest_bytes);
 }
 
 void A64EmitX64::CurrentRelocBases(u64* b) const {
@@ -1005,11 +1133,11 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 // absolute host address (GenImageSlots), and several regions (one per guest library) can be loaded into one cache, at
 // any time, side by side. A region file holds a header, the region's tables (sorted, used where they are mapped), its
 // pool slice and, from a page boundary, its code, which is mapped into the image area: a process reads only the pages
-// it runs, and they stay shared with other processes until one is written (a link).
+// it runs, and they stay shared with other processes: jumps between the region's blocks are finished in the file.
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '5'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '7'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1075,6 +1203,7 @@ void A64EmitX64::UnloadImageRegions() {
     }
     loaded_regions.clear();
     regions_by_guest.clear();
+    region_blocks_armed = false;
 }
 
 bool A64EmitX64::BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off, u64 pool_size) {
@@ -1259,13 +1388,26 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
                 std::memcpy(slab.data() + (from - lo), from, static_cast<size_t>(to - from));
             }
         }
-        // Links are written unlinked: each one is linked in the process that registers its block.
+        // Jumps between the blocks are finished here. The others go to their stubs, in every process.
+        tsl::robin_map<u64, const Candidate*> targets;
+        for (const auto& c : cands) {
+            if (c.keep) {
+                targets.emplace(c.desc, &c);
+            }
+        }
         std::vector<RegionLink> out_links;
         for (const auto& [c, l] : links) {
-            if (kept(c)) {
-                UnlinkIn(slab.data(), l);
-                out_links.push_back(l);
+            if (!kept(c)) {
+                continue;
             }
+            const auto to = targets.find(l.target & ~kWithoutFlags);
+            if (to == targets.end() || ((l.target & kWithoutFlags) != 0 && !to->second->writes_flags_first)) {
+                UnlinkIn(slab.data(), l);
+                continue;
+            }
+            const s32 rel32 = static_cast<s32>(s64{to->second->off} - (s64{l.site_off} + 4));
+            std::memcpy(slab.data() + l.site_off, &rel32, sizeof rel32);
+            out_links.push_back(l);
         }
         const auto by_pc = [](const RegionBlock& a, const RegionBlock& b) {
             const u64 pa = A64::LocationDescriptor{IR::LocationDescriptor{a.desc}}.PC();
@@ -1273,7 +1415,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             return pa != pb ? pa < pb : a.desc < b.desc;
         };
         std::sort(blocks.begin(), blocks.end(), by_pc);
-        std::sort(out_links.begin(), out_links.end(), [](const RegionLink& a, const RegionLink& b) { return a.site_off < b.site_off; });
+        std::sort(out_links.begin(), out_links.end(), [](const RegionLink& a, const RegionLink& b) { return a.target != b.target ? a.target < b.target : a.site_off < b.site_off; });
         std::vector<FastmemTable::StaticEntry> fms;
         for (const auto& [c, e] : fm_sites) {
             if (kept(c)) {
@@ -1418,7 +1560,7 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     if (tables == MAP_FAILED) {
         return 0;
     }
-    // The code replaces the reserved memory at its place in the image area (writable: links are written into it).
+    // The code replaces the reserved memory at its place in the image area (writable: a jump to a block that is dropped is written).
     void* const at = mmap(reinterpret_cast<void*>(base), static_cast<size_t>(mapped), PROT_READ | PROT_WRITE | PROT_EXEC,
                           MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(offset + hdr.code_file_off));
     if (at == MAP_FAILED) {
@@ -1456,7 +1598,9 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     t += hdr.n_markers * sizeof(LoadedMarker);
     region.restarts = reinterpret_cast<const LoadedRestart*>(t);
     region.n_restarts = static_cast<size_t>(hdr.n_restarts);
-    region.state.assign(region.n_blocks, CachedBlock::Pending);
+    region.dropped.assign((region.n_blocks + 63) / 64, 0);
+    region.closed.assign((region.n_blocks + 63) / 64, 0);
+    region.armed = std::make_unique<ArmedRanges>();
     region.tables = tables;
     region.tables_size = map_size;
     fastmem_patch_info.AddRegion(base, hdr.code_size, fm, static_cast<size_t>(hdr.n_fastmem), std::move(callbacks));

@@ -209,6 +209,14 @@ std::optional<u64> A64EmitX64::BlockContaining(u64 rip) {
             return l.Value();
         }
     }
+    if (const LoadedRegion* const r = RegionAt(rip)) {
+        for (size_t i = 0; i < r->n_blocks; i++) {
+            if (rip - r->base >= r->blocks[i].off && rip - r->base < u64(r->blocks[i].off) + r->blocks[i].size) {
+                return r->blocks[i].desc;
+            }
+        }
+        return std::nullopt;
+    }
     if (static_image.active && rip >= reinterpret_cast<u64>(static_image.code_begin)) {
         return StaticImageBlockAt(rip - reinterpret_cast<u64>(static_image.code_begin));
     }
@@ -584,6 +592,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead&
 
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
     block_ranges.AddRange(range, descriptor);
+    DropLoadedBlock(descriptor);  // this one takes its place
     auto bd = RegisterBlock(descriptor, entrypoint, size);
     if (writes_flags_first) {
         block_descriptors.find(descriptor).value().writes_flags_first = 1;
@@ -866,6 +875,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), descriptor.PC() + 7);
     block_ranges.AddRange(range, descriptor);
     PerfMapRegister(entrypoint, code.getCurr(), "a64_inline_objc_msgSend");
+    DropLoadedBlock(descriptor);  // this one takes its place
     auto bd = RegisterBlock(descriptor, entrypoint, size);
     block_descriptors.find(descriptor).value().persistable = 1;
     return bd;
@@ -2517,10 +2527,11 @@ std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> A64Emit
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
     // Loaded blocks armed for this memory are not registered on lookup any more: it may hold other code now.
     tsl::robin_set<IR::LocationDescriptor> loaded;
+    bool dropped = false;
     for (const auto& r : ranges) {
         const u64 first = boost::icl::first(r), last = boost::icl::last(r);
         if (first <= last) {
-            DropCachedBlocks(first, last == ~u64{0} ? last : last + 1, true, &loaded);
+            dropped |= DropCachedBlocks(first, last == ~u64{0} ? last : last + 1, true, &loaded);
         }
     }
     auto locations = block_ranges.InvalidateRanges(ranges);
@@ -2555,7 +2566,7 @@ bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
         }
     }
     if (locations.empty()) {
-        return false;
+        return dropped;
     }
     InvalidateBasicBlocks(locations);
     return true;

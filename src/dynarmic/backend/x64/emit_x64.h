@@ -392,6 +392,8 @@ protected:
     };
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
+    // Takes a block of a loaded file out of use, if there is one for the location: no jump of the file leads to it any more.
+    virtual bool DropLoadedBlock(IR::LocationDescriptor) { return false; }
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
@@ -537,6 +539,9 @@ protected:
             size_t size() const { return n; }
             u64& operator[](size_t i) { return w[i]; }
             u64 operator[](size_t i) const { return w[i]; }
+            bool Bit(size_t i) const { return (w[i >> 6] >> (i & 63)) & 1; }
+            // the caller has the lock; others may read
+            void Flip(size_t i) { __atomic_store_n(&w[i >> 6], w[i >> 6] ^ u64(1) << (i & 63), __ATOMIC_RELAXED); }
         };
         ZeroBits dead;
         ZeroBits live;  // registered in lf_map (static blocks never go into block_descriptors)
