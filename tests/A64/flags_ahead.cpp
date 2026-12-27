@@ -65,7 +65,7 @@ struct Env final : A64::UserCallbacks {
     }
     std::optional<u32> MemoryReadCode(u64 pc) override {
         const u64 i = (pc - kCode) / 4;
-        return i < code.size() ? std::optional{code[i]} : std::nullopt;
+        return i < code.size() ? std::optional{__atomic_load_n(&code[i], __ATOMIC_ACQUIRE)} : std::nullopt;
     }
     u8 MemoryRead8(u64) override { return static_cast<u8>(Read()); }
     u16 MemoryRead16(u64) override { return static_cast<u16>(Read()); }
