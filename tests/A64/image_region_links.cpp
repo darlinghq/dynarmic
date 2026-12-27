@@ -51,6 +51,15 @@ const std::vector<u32> kProgram{
 constexpr size_t kBlocks = 6;
 constexpr size_t kStarts[kBlocks]{0, 2, 4, 6, 8, 9};
 
+// Blocks that are left in the middle, by each kind of condition. All of them hold; the svc after each is never reached.
+const std::vector<u32> kExits{
+    Add(0, 1), 0xB400005F, 0xD4000001,              // 0: cbz xzr, 3
+    Add(1, 1), 0x3618005F, 0xD4000001,              // 3: tbz wzr, #3, 6
+    Add(2, 1), 0xEB1F03FF, 0x54000040, 0xD4000001,  // 6: cmp xzr, xzr; b.eq 10
+    Add(3, 1), 0xB5000040, 0xD4000001,              // 10: cbnz x0, 13
+    0xD4000001,                                     // 13: svc #0
+};
+
 struct Env final : A64::UserCallbacks {
     A64::Jit* jit = nullptr;
     std::vector<u32> code = kProgram;
@@ -88,6 +97,8 @@ struct Process {
         conf.global_monitor = &monitor;
         conf.enable_cycle_counting = false;
         conf.shared_translations = true;
+        conf.max_side_exits = 3;
+        conf.side_exits_forward_only = true;
         conf.persist_svc_lo = 0;
         conf.persist_svc_hi = ~u64(0);
         conf.image_area_size = 64 << 20;
@@ -372,6 +383,41 @@ TEST_CASE("Image region: another thread replaces its blocks", "[a64][image-regio
         other.join();
         REQUIRE(!older);
         REQUIRE(process.Run() == Result{1, 50, 50, 50, 50});
+    }
+}
+
+// The same with the conditional jumps by which a block is left in its middle, translated here or from a file: they are linked,
+// sent back to their stubs and linked again under a thread that runs through them.
+TEST_CASE("Image region: another thread replaces the targets of conditional jumps", "[a64][image-region]") {
+    const std::vector<size_t> starts{0, 3, 6, 10, 13};
+    const File file = MakeRegion(kExits, starts);
+    for (size_t round = 0; round < 40; round++) {
+        Process process;
+        process.env.code = kExits;
+        if (round % 2 == 0) {
+            REQUIRE(A64::Jit::LoadImageRegion(*process.shared, fileno(file.get()), 0, kKey, 1) == starts.size());
+            REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, At(kExits.size())) == starts.size());
+        }
+        REQUIRE(process.Run() == Result{1, 1, 1, 1, 0});
+        std::atomic<u32> done = 0;
+        std::thread other{[&] {
+            for (u32 i = 1; i <= 50; i++) {
+                for (const u32 reg : {3, 2, 1}) {
+                    __atomic_store_n(&process.env.code[starts[reg]], Add(reg, i), __ATOMIC_RELEASE);
+                    A64::Jit::InvalidateCacheRange(*process.shared, At(starts[reg]), 4);
+                }
+                done = i;
+            }
+        }};
+        bool older = false;
+        for (u32 seen = 0; seen < 50;) {
+            seen = done;
+            const Result result = process.Run();
+            older |= std::any_of(result.begin() + 1, result.begin() + 4, [&](u64 value) { return value < seen; });
+        }
+        other.join();
+        REQUIRE(!older);
+        REQUIRE(process.Run() == Result{1, 50, 50, 50, 0});
     }
 }
 

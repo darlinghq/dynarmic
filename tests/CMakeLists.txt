@@ -86,6 +86,7 @@ if ("x86_64" IN_LIST ARCHITECTURE)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/recompile_on_fault.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" A64/scalar_fp.cpp)
         target_architecture_specific_sources(dynarmic_tests "x86_64" x64/recompile_marker_table.cpp)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" x64/rel32_links.cpp)
     endif()
 
     target_architecture_specific_sources(dynarmic_tests "x86_64"
