@@ -65,7 +65,7 @@ struct Env final : A64::UserCallbacks {
     }
     std::optional<u32> MemoryReadCode(u64 pc) override {
         const u64 i = (pc - kCode) / 4;
-        return i < code.size() ? std::optional{code[i]} : std::nullopt;
+        return i < code.size() ? std::optional{__atomic_load_n(&code[i], __ATOMIC_ACQUIRE)} : std::nullopt;
     }
     u8 MemoryRead8(u64) override { return static_cast<u8>(Read()); }
     u16 MemoryRead16(u64) override { return static_cast<u16>(Read()); }
@@ -867,9 +867,13 @@ TEST_CASE("Flags ahead: a target that another thread replaces", "[a64][flags-ahe
     // Both versions are one word apart: cmp x0, #1 or cset x4, eq at the second instruction, then cset x4, eq
     std::atomic<bool> stop = false;
     std::thread other{[&] {
+        size_t changes = 0;
         for (bool reads = true; !stop; reads = !reads) {
             __atomic_store_n(&process.env.code[5], reads ? kCsetX4Eq : 0xF100041F, __ATOMIC_RELEASE);
             A64::Jit::InvalidateCacheRange(*process.shared, kCode + 5 * 4, 4);
+            if (++changes % 8 == 0) {  // a translation of code that changes meanwhile is thrown away: leave time for one
+                std::this_thread::sleep_for(std::chrono::microseconds{100});
+            }
         }
     }};
     size_t old = 0, right = 0;

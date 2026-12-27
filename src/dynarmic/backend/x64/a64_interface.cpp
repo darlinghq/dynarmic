@@ -158,7 +158,8 @@ struct Jit::SharedCode final {
     Jit::SharedStats stats;  // under mutex()
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
-    u64 invalidate_gen = 0;
+    // Threads look at it without the mutex, too (GetBlock).
+    std::atomic<u64> invalidate_gen = 0;
     // The last invalidated ranges (under the mutex): code translated while it was rewritten is not registered. invalidate_gen
     // can't tell, it only counts invalidations that found a block.
     u64 invalidations = 0;
@@ -860,7 +861,7 @@ private:
                     std::fprintf(stderr, "a64 getblock-fd: MISMATCH desc %#llx probe %p (owner %#llx) map %p (owner %#llx) gen %llu\n",
                                  (unsigned long long)current_location.Value(), (const void*)ep, (unsigned long long)emitter.OwnerOf(ep),
                                  (const void*)want, (unsigned long long)(want ? emitter.OwnerOf(want) : 0),
-                                 (unsigned long long)shared->invalidate_gen);
+                                 (unsigned long long)shared->invalidate_gen.load());
                     const u32 end = fill_ring_pos.load();
                     int shown = 0;
                     for (u32 k = 0; k < kFillRing && shown < 4; k++) {
@@ -925,7 +926,7 @@ private:
                     return ep;
                 }
             }
-            const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+            const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen.load() : 0;
             const u64 invalidations_at_miss = shared->invalidations;
             if (conf.shared_translations) {
                 lock.unlock();
@@ -1154,7 +1155,7 @@ private:
         if (!fd_verify) {
             return;
         }
-        fill_ring[fill_ring_pos.fetch_add(1) % kFillRing] = {desc, code, path, static_cast<u32>(shared->invalidate_gen), static_cast<int>(gettid())};
+        fill_ring[fill_ring_pos.fetch_add(1) % kFillRing] = {desc, code, path, static_cast<u32>(shared->invalidate_gen.load()), static_cast<int>(gettid())};
     }
 
     bool invalidate_entire_cache = false;
