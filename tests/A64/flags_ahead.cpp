@@ -601,6 +601,7 @@ struct OneSided {
     std::vector<u32> compare;  // equal operands but where the comment says something else
     u32 exit;                  // taken; its inverse is not
     bool leaves_out = true;    // the flags, for the side that writes them
+    bool again = true;         // the compare can be done again from the guest's registers
 };
 constexpr u32 kCbzX5 = 0xB4000005, kLoadX11 = 0xF940012B, kTrap = 0xD43E0000;
 const std::vector<OneSided> kOneSided{
@@ -611,10 +612,11 @@ const std::vector<OneSided> kOneSided{
     {{0xAB06005F}, 0x54000001},                     // cmn x2, x6 (6, and a carry); b.ne
     {{0xEA05005F}, 0x54000000},                     // tst x2, x5; b.eq
     {{0xEB05005F, 0xFA430040}, 0x54000001, false},  // cmp x2, x5; ccmp x2, x3, #0, eq (does not compare); b.ne: 0, as flags left out look
-    {{0xEB05005F, 0xFA430042}, 0x54000001},         // ccmp x2, x3, #2, eq
-    {{0xEB05005F, 0xFA430046}, 0x54000000},         // ccmp x2, x3, #6, eq; b.eq
+    {{0xEB05005F, 0xFA430042}, 0x54000001, true, false},         // ccmp x2, x3, #2, eq
+    {{0xEB05005F, 0xFA430046}, 0x54000000, true, false},         // ccmp x2, x3, #6, eq; b.eq
     {{0xEB05005F, 0xFA430041}, 0x54000001, false},  // ccmp x2, x3, #1, eq: flags the host's compare can't give
     {{0x1E632040}, 0x54000000},                     // fcmp d2, d3; b.eq
+    {{0x1EE32040}, 0x54000000, true, false},        // fcmp h2, h3; b.eq
     {{0x1E672040}, 0x54000004},                     // fcmp d2, d7 (greater); b.mi
     {{0x1E6220E0}, 0x5400000A},                     // fcmp d7, d2; b.ge
     {{0xEB03005F}, kCbzX5, false},                  // cmp x2, x3; cbz x5: not a condition on the flags
@@ -649,8 +651,8 @@ struct OneSidedProgram {
         if (!taken_reads && !backward && !ends_block) {
             return false;  // a side exit: the other side is in the same block, and reads them after a load that may fault
         }
-        if (!taken_reads && backward && c.compare.size() == 2) {
-            return false;  // that link looks for a halt, by a compare, and a ccmp can't be done again after it
+        if (!taken_reads && backward && !c.again) {
+            return false;  // that link looks for a halt, by a compare, and this one can't be done again after it
         }
         return c.leaves_out;
     }

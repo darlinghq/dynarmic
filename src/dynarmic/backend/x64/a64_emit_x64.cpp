@@ -3741,6 +3741,7 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     const CodePtr site = code.getCurr();
     code.dd(0);
     if (exit_without_flags) {
+        ASSERT(!exit_without_flags->stored_for);  // whoever emits the ways out has seen to those that need the flags
         target = WithoutFlags(target);
     }
     if (op == kJmp) {
@@ -3772,6 +3773,7 @@ CodePtr A64EmitX64::LinkedTo(IR::LocationDescriptor target) const {
 }
 
 void A64EmitX64::EmitStoreFlags(const A64EmitContext::ExitWithoutFlags& e) {
+    ASSERT(e.in_host || e.redo);
     if (!e.in_host) {
         EmitRedo(*e.redo, e.kind);
     }
@@ -3861,8 +3863,9 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
     const auto to_then = forward(then_), to_else = forward(else_);
     if (exit_without_flags && exit_without_flags->stored_for) {
         // One of the two needs the flags. The other one comes last if it is the next code (JoinFinalJump) or loops.
+        const u8 stored_for = std::exchange(exit_without_flags->stored_for, u8(0));
         const auto without_flags = exit_without_flags;
-        const bool store_then = without_flags->stored_for == 1;
+        const bool store_then = stored_for == 1;
         const IR::Terminal &stored = store_then ? then_ : else_, &other = store_then ? else_ : then_;
         const auto to_stored = store_then ? to_then : to_else, to_other = store_then ? to_else : to_then;
         const int cc_other = store_then ? cc ^ 1 : cc;
@@ -4473,10 +4476,21 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor 
                 break;
             }
         }
-        Xbyak::Label pass = EmitCond(terminal.if_);
-        EmitTerminal(terminal.else_, initial_location, is_single_step);
+        Xbyak::Label pass = EmitCond(terminal.if_);  // more than one jump, but no change of the flags
+        const auto without_flags = exit_without_flags;
+        const auto side = [&](const IR::Terminal& t, u8 bit) {
+            exit_without_flags = without_flags;
+            if (without_flags && (without_flags->stored_for & bit)) {
+                EmitStoreFlags(*without_flags);
+                exit_without_flags.reset();
+            } else if (without_flags) {
+                exit_without_flags->stored_for = 0;
+            }
+            EmitTerminal(t, initial_location, is_single_step);
+        };
+        side(terminal.else_, 2);
         code.L(pass);
-        EmitTerminal(terminal.then_, initial_location, is_single_step);
+        side(terminal.then_, 1);
         break;
     }
 }
