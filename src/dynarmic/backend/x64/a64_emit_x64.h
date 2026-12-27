@@ -351,6 +351,7 @@ protected:
     std::optional<IR::LocationDescriptor> pending_call;
     // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
     std::vector<std::function<void()>> terminal_links, terminal_cold;
+    std::vector<std::function<void()>> terminal_tail;  // what comes behind a block's end, in its hot code: links in it are saved with the block
     static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
     void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
     void EmitCallReturnSite(IR::LocationDescriptor next);

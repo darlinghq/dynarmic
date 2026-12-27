@@ -555,6 +555,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const FlagsAhead&
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
     }
+    for (auto& tail : terminal_tail) {
+        tail();
+        code.int3();
+    }
+    terminal_tail.clear();
     if (!ctx.deferred_emits.empty()) {
         code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
     }
@@ -3862,7 +3867,8 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
     const auto pc = [](const IR::LocationDescriptor& l) { return A64::LocationDescriptor{l}.PC(); };
     const auto to_then = forward(then_), to_else = forward(else_);
     if (exit_without_flags && exit_without_flags->stored_for) {
-        // One of the two needs the flags. The other one comes last if it is the next code (JoinFinalJump) or loops.
+        // One of the two needs the flags. The other one comes last if it is the next code (JoinFinalJump). When it loops, nothing
+        // is in its way, and the store is behind the end of the block.
         const u8 stored_for = std::exchange(exit_without_flags->stored_for, u8(0));
         const auto without_flags = exit_without_flags;
         const bool store_then = stored_for == 1;
@@ -3870,6 +3876,20 @@ void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Termina
         const auto to_stored = store_then ? to_then : to_else, to_other = store_then ? to_else : to_then;
         const int cc_other = store_then ? cc ^ 1 : cc;
         const bool other_first = to_other && !(to_stored && pc(*to_other) < pc(*to_stored));
+        if (!to_other) {
+            const auto store = std::make_shared<Xbyak::Label>();
+            code.JCC(cc_other ^ 1, *store, code.T_NEAR);
+            exit_without_flags = without_flags;
+            EmitTerminal(other, initial_location, is_single_step);
+            terminal_tail.push_back([this, store, without_flags = *without_flags, stored, initial_location, is_single_step] {
+                code.L(*store);
+                exit_without_flags.reset();
+                EmitStoreFlags(without_flags);
+                EmitTerminal(stored, initial_location, is_single_step);
+                final_jump.reset();  // rarely run: not to be followed by its target
+            });
+            return;
+        }
         Xbyak::Label pass;
         if (other_first) {
             EmitRel32Link(cc_other, *to_other);
