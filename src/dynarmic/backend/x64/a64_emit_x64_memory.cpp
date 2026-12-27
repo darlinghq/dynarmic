@@ -14,7 +14,6 @@
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
-#include <mcl/scope_exit.hpp>
 #include <mcl/type_traits/integer_of_size.hpp>
 #include <xbyak/xbyak.h>
 #include <Zydis/Zydis.h>
@@ -246,36 +245,39 @@ void A64EmitX64::GenFoldedFixups() {
 }
 
 void A64EmitX64::GenFastmemFallbacks() {
-    for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-        m->reserve(2048);
-    }
-    SCOPE_EXIT {
-        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-            m->shrink_to_fit();
-        }
+    // Every process has all of the ~6,000 thunks, so a thunk only moves its registers to and from the places of the
+    // arguments and the result. Saving and restoring the caller-saved registers and calling the callback are done by
+    // routines that the thunks share.
+    struct SharedRoutines {
+        const void* save;
+        const void* restore;
     };
-    // A thunk is mostly the save and restore of the caller-saved registers: ~50 of its ~60 instructions, position
-    // independent, a few variants for ~6,000 thunks in every process. Each is encoded once and copied after that.
-    std::map<std::pair<bool, std::optional<HostLoc>>, std::vector<u8>> sequences;
-    const auto emit_sequence = [&](bool save, std::optional<HostLoc> except) {
-        auto& bytes = sequences[{save, except}];
-        if (!bytes.empty()) {
-            std::memcpy(code.getCurr<u8*>(), bytes.data(), bytes.size());
-            code.setSize(code.getSize() + bytes.size());
+    std::map<std::optional<HostLoc>, SharedRoutines> save_restore;
+    const auto emit_save_restore = [&](std::optional<HostLoc> except) {
+        if (save_restore.contains(except)) {
             return;
         }
-        const u8* const start = code.getCurr();
-        if (save) {
-            except ? ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PushCallerSaveRegistersAndAdjustStack(code);
-        } else {
-            except ? ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PopCallerSaveRegistersAndAdjustStack(code);
-        }
-        bytes.assign(start, code.getCurr());
+        SharedRoutines routines;
+        // The stack at the entry of a thunk is as for any function. The return address into the thunk stays below the
+        // saved registers, with 8 bytes for the alignment; a copy of it is used to return.
+        code.align();
+        routines.save = code.getCurr();
+        code.lea(rsp, ptr[rsp - 8]);
+        except ? ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PushCallerSaveRegistersAndAdjustStack(code);
+        code.push(qword[rsp + ABI_CallerSaveStackSize(except) + 8]);
+        code.ret();
+        // Jumped to; returns to the caller of the thunk.
+        code.align();
+        routines.restore = code.getCurr();
+        except ? ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, *except) : ABI_PopCallerSaveRegistersAndAdjustStack(code);
+        code.lea(rsp, ptr[rsp + 16]);
+        code.ret();
+        save_restore.emplace(except, routines);
     };
-    const auto save_all = [&] { emit_sequence(true, std::nullopt); };
-    const auto restore_all = [&] { emit_sequence(false, std::nullopt); };
-    const auto save_except = [&](HostLoc loc) { emit_sequence(true, loc); };
-    const auto restore_except = [&](HostLoc loc) { emit_sequence(false, loc); };
+    const auto save_all = [&] { code.call(save_restore.at(std::nullopt).save); };
+    const auto restore_all_and_return = [&] { code.jmp(save_restore.at(std::nullopt).restore, code.T_NEAR); };
+    const auto save_except = [&](HostLoc loc) { code.call(save_restore.at(loc).save); };
+    const auto restore_except_and_return = [&](HostLoc loc) { code.jmp(save_restore.at(loc).restore, code.T_NEAR); };
 
     const std::initializer_list<int> idxes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const std::array<std::pair<size_t, ArgCallback>, 4> read_callbacks{{
@@ -297,57 +299,41 @@ void A64EmitX64::GenFastmemFallbacks() {
         {64, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive64>(conf.callbacks)},
     }};
 
+    emit_save_restore(std::nullopt);
+    emit_save_restore(HostLoc::RAX);
+    for (int idx : idxes) {
+        emit_save_restore(HostLocXmmIdx(idx));
+        if (idx != 4 && idx != 15) {
+            emit_save_restore(HostLocRegIdx(idx));
+        }
+    }
+
+    // The callbacks by (ordered, bit size): address in ABI_PARAM2, value in ABI_PARAM3 or xmm1, expected value of an
+    // exclusive write in rax or rdx:rax; the result is in ABI_RETURN or xmm1.
+    std::map<std::pair<bool, size_t>, const void*> call_read, call_write, call_exclusive_write;
+    const auto emit_shared_call = [&](auto& routines, bool ordered, size_t bitsize, auto&& before, auto&& call, auto&& after) {
+        code.align();
+        routines[{ordered, bitsize}] = code.getCurr();
+        code.sub(rsp, 8);
+        before();
+        EmitFallbackPinnedStore();
+        call();
+        EmitFallbackPinnedLoad();
+        after();
+        code.add(rsp, 8);
+        code.ret();
+    };
     for (bool ordered : {false, true}) {
-        for (int vaddr_idx : idxes) {
-            if (vaddr_idx == 4 || vaddr_idx == 15) {
-                continue;
+        const auto fence = [&] {
+            if (ordered) {
+                code.mfence();
             }
-
-            for (int value_idx : idxes) {
-                code.align();
-                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                save_except(HostLocXmmIdx(value_idx));
-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                }
-                if (ordered) {
-                    code.mfence();
-                }
-                EmitFallbackPinnedStore();
-                code.call(memory_read_128);
-                EmitFallbackPinnedLoad();
-                if (value_idx != 1) {
-                    code.movaps(Xbyak::Xmm{value_idx}, xmm1);
-                }
-                restore_except(HostLocXmmIdx(value_idx));
-                code.ret();
-                PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
-
-                code.align();
-                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                save_all();
-                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                }
-                if (value_idx != 1) {
-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
-                }
-                EmitFallbackPinnedStore();
-                code.call(memory_write_128);
-                EmitFallbackPinnedLoad();
-                if (ordered) {
-                    code.mfence();
-                }
-                restore_all();
-                code.ret();
-                PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
-
-                code.align();
-                exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
-                save_except(HostLoc::RAX);
-                if (value_idx != 1) {
-                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
-                }
+        };
+        const auto nothing = [] {};
+        emit_shared_call(call_read, ordered, 128, fence, [&] { code.call(memory_read_128); }, nothing);
+        emit_shared_call(call_write, ordered, 128, nothing, [&] { code.call(memory_write_128); }, fence);
+        emit_shared_call(
+            call_exclusive_write, ordered, 128, [&] {
                 if (code.HasHostFeature(HostFeature::SSE41)) {
                     code.movq(xmm2, rax);
                     code.pinsrq(xmm2, rdx, 1);
@@ -356,107 +342,129 @@ void A64EmitX64::GenFastmemFallbacks() {
                     code.movq(xmm0, rdx);
                     code.punpcklqdq(xmm2, xmm0);
                 }
+            },
+            [&] { code.call(memory_exclusive_write_128); }, nothing);
+        for (const auto& [bitsize, callback] : read_callbacks) {
+            emit_shared_call(call_read, ordered, bitsize, fence, [&, &callback = callback] { callback.EmitCall(code); }, nothing);
+        }
+        for (const auto& [bitsize, callback] : write_callbacks) {
+            emit_shared_call(
+                call_write, ordered, bitsize, [&, bitsize = bitsize] { code.ZeroExtendFrom(bitsize, code.ABI_PARAM3); },
+                [&, &callback = callback] { callback.EmitCall(code); }, fence);
+        }
+        for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
+            emit_shared_call(
+                call_exclusive_write, ordered, bitsize, [&, bitsize = bitsize] {
+                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+                    code.mov(code.ABI_PARAM4, rax);
+                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
+                },
+                [&, &callback = callback] { callback.EmitCall(code); }, nothing);
+        }
+    }
+
+    // vaddr and value to ABI_PARAM2 and ABI_PARAM3
+    const auto move_arguments = [&](int vaddr_idx, int value_idx) {
+        if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
+            code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
+        } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
+            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+            if (value_idx != code.ABI_PARAM3.getIdx()) {
+                code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+            }
+        } else {
+            if (value_idx != code.ABI_PARAM3.getIdx()) {
+                code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
+            }
+            if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+            }
+        }
+    };
+    const auto start_thunk = [&](FallbackTable& table, bool ordered, size_t bitsize, int vaddr_idx, int value_idx) {
+        code.align();
+        table[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+    };
+    const auto end_thunk = [&](FallbackTable& table, const char* name, bool ordered, size_t bitsize, int vaddr_idx, int value_idx) {
+        if (PerfMapEnabled()) {
+            PerfMapRegister(table[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_{}_fallback_{}", name, bitsize));
+        }
+    };
+
+    for (bool ordered : {false, true}) {
+        for (int vaddr_idx : idxes) {
+            if (vaddr_idx == 4 || vaddr_idx == 15) {
+                continue;
+            }
+
+            for (int value_idx : idxes) {
+                start_thunk(read_fallbacks, ordered, 128, vaddr_idx, value_idx);
+                save_except(HostLocXmmIdx(value_idx));
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                     code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                 }
-                EmitFallbackPinnedStore();
-                code.call(memory_exclusive_write_128);
-                EmitFallbackPinnedLoad();
-                restore_except(HostLoc::RAX);
-                code.ret();
-                PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_exclusive_write_fallback_128");
+                code.call(call_read.at({ordered, 128}));
+                if (value_idx != 1) {
+                    code.movaps(Xbyak::Xmm{value_idx}, xmm1);
+                }
+                restore_except_and_return(HostLocXmmIdx(value_idx));
+                end_thunk(read_fallbacks, "read", ordered, 128, vaddr_idx, value_idx);
+
+                start_thunk(write_fallbacks, ordered, 128, vaddr_idx, value_idx);
+                save_all();
+                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                }
+                if (value_idx != 1) {
+                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
+                }
+                code.call(call_write.at({ordered, 128}));
+                restore_all_and_return();
+                end_thunk(write_fallbacks, "write", ordered, 128, vaddr_idx, value_idx);
+
+                start_thunk(exclusive_write_fallbacks, ordered, 128, vaddr_idx, value_idx);
+                save_except(HostLoc::RAX);
+                if (value_idx != 1) {
+                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
+                }
+                if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
+                    code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
+                }
+                code.call(call_exclusive_write.at({ordered, 128}));
+                restore_except_and_return(HostLoc::RAX);
+                end_thunk(exclusive_write_fallbacks, "exclusive_write", ordered, 128, vaddr_idx, value_idx);
 
                 if (value_idx == 4 || value_idx == 15) {
                     continue;
                 }
 
-                for (const auto& [bitsize, callback] : read_callbacks) {
-                    code.align();
-                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                for (const size_t bitsize : {8, 16, 32, 64}) {
+                    start_thunk(read_fallbacks, ordered, bitsize, vaddr_idx, value_idx);
                     save_except(HostLocRegIdx(value_idx));
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
                         code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
                     }
-                    if (ordered) {
-                        code.mfence();
-                    }
-                    EmitFallbackPinnedStore();
-                    callback.EmitCall(code);
-                    EmitFallbackPinnedLoad();
+                    code.call(call_read.at({ordered, bitsize}));
                     if (value_idx != code.ABI_RETURN.getIdx()) {
                         code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
                     }
-                    restore_except(HostLocRegIdx(value_idx));
                     code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
-                    code.ret();
-                    if (PerfMapEnabled()) {
-                        PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
-                    }
-                }
+                    restore_except_and_return(HostLocRegIdx(value_idx));
+                    end_thunk(read_fallbacks, "read", ordered, bitsize, vaddr_idx, value_idx);
 
-                for (const auto& [bitsize, callback] : write_callbacks) {
-                    code.align();
-                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    start_thunk(write_fallbacks, ordered, bitsize, vaddr_idx, value_idx);
                     save_all();
-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                    } else {
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        }
-                    }
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    EmitFallbackPinnedStore();
-                    callback.EmitCall(code);
-                    EmitFallbackPinnedLoad();
-                    if (ordered) {
-                        code.mfence();
-                    }
-                    restore_all();
-                    code.ret();
-                    if (PerfMapEnabled()) {
-                        PerfMapRegister(write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_write_fallback_{}", bitsize));
-                    }
-                }
+                    move_arguments(vaddr_idx, value_idx);
+                    code.call(call_write.at({ordered, bitsize}));
+                    restore_all_and_return();
+                    end_thunk(write_fallbacks, "write", ordered, bitsize, vaddr_idx, value_idx);
 
-                for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
-                    code.align();
-                    exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    start_thunk(exclusive_write_fallbacks, ordered, bitsize, vaddr_idx, value_idx);
                     save_except(HostLoc::RAX);
-                    if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
-                        code.xchg(code.ABI_PARAM2, code.ABI_PARAM3);
-                    } else if (vaddr_idx == code.ABI_PARAM3.getIdx()) {
-                        code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                    } else {
-                        if (value_idx != code.ABI_PARAM3.getIdx()) {
-                            code.mov(code.ABI_PARAM3, Xbyak::Reg64{value_idx});
-                        }
-                        if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
-                            code.mov(code.ABI_PARAM2, Xbyak::Reg64{vaddr_idx});
-                        }
-                    }
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
-                    code.mov(code.ABI_PARAM4, rax);
-                    code.ZeroExtendFrom(bitsize, code.ABI_PARAM4);
-                    EmitFallbackPinnedStore();
-                    callback.EmitCall(code);
-                    EmitFallbackPinnedLoad();
-                    restore_except(HostLoc::RAX);
-                    code.ret();
-                    if (PerfMapEnabled()) {
-                        PerfMapRegister(exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
-                    }
+                    move_arguments(vaddr_idx, value_idx);
+                    code.call(call_exclusive_write.at({ordered, bitsize}));
+                    restore_except_and_return(HostLoc::RAX);
+                    end_thunk(exclusive_write_fallbacks, "exclusive_write", ordered, bitsize, vaddr_idx, value_idx);
                 }
             }
         }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include <mcl/stdint.hpp>
 
@@ -128,5 +129,8 @@ void ABI_PopCallerSaveRegistersAndAdjustStack(BlockOfCode& code, size_t frame_si
 
 void ABI_PushCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception);
 void ABI_PopCallerSaveRegistersAndAdjustStackExcept(BlockOfCode& code, HostLoc exception);
+
+/// How far the two functions above, or those without an exception, move the stack pointer.
+size_t ABI_CallerSaveStackSize(std::optional<HostLoc> exception);
 
 }  // namespace Dynarmic::Backend::X64
