@@ -33,7 +33,7 @@ namespace Dynarmic::Backend::X64 {
 
 namespace {
 
-constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '4'};
+constexpr char kMagic[8] = {'A', '6', '4', 'I', 'M', 'G', '0', '5'};
 
 struct Header {
     char magic[8];
@@ -52,7 +52,7 @@ struct Header {
 
 struct FileBlock {
     u64 desc;
-    u32 off, size, guest_bytes, pad;
+    u32 off, size, guest_bytes, writes_flags_first;  // see EmitX64::BlockDescriptor
 };
 static_assert(sizeof(FileBlock) == 24);
 u64 RegionPC(const A64EmitX64::RegionBlock& b) {
@@ -174,6 +174,9 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     add(terminal_handler_call_stack_miss);
     add(terminal_handler_br_check);
     add(terminal_handler_call_check);
+    for (const void* handler : terminal_handler_store_flags) {
+        add(handler);
+    }
     add(code.GetReturnFromRunCodeAddress());
     add(code.GetForceReturnFromRunCodeAddress());
     add(code.GetConstantPoolData());
@@ -184,6 +187,7 @@ u64 A64EmitX64::PreludeLayoutHash() const {
     MixInto(h, fast_dispatch_table_size);
     MixInto(h, conf.fold_addresses_with_halt_check);  // not a layout, but another kind of code
     MixInto(h, conf.fence_before_acquire_loads);
+    MixInto(h, conf.flags_look_ahead + 2 * conf.check_unread_flags);
     return h;
 }
 
@@ -321,7 +325,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
 
     struct Candidate {
         u64 desc;
-        u32 off, size, guest_bytes;
+        u32 off, size, guest_bytes, writes_flags_first;
         bool keep;
     };
     std::vector<Candidate> cands;
@@ -353,13 +357,13 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
             if (!bd.persistable || ep < begin_u || ep + bd.size > begin_u + code_size || !in_ranges(pc)) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - begin_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.writes_flags_first, true});
         }
         for (const auto& b : cached_blocks) {
             if ((b.state == CachedBlock::Pending || b.state == CachedBlock::Armed) && in_ranges(CachedPC(b)) && !InImageRegion(b.desc) &&
                 b.ep >= begin_u && b.ep + b.size <= begin_u + code_size &&
                 !block_descriptors.count(IR::LocationDescriptor{b.desc})) {
-                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, true});
+                cands.push_back({b.desc, static_cast<u32>(b.ep - begin_u), b.size, b.guest_bytes, b.writes_flags_first, true});
             }
         }
         if (cands.empty()) {
@@ -531,7 +535,7 @@ size_t A64EmitX64::SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, 
         std::vector<FileBlock> blocks;
         for (const auto& c : cands) {
             if (c.keep) {
-                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(FileBlock{c.desc, c.off, c.size, c.guest_bytes, c.writes_flags_first});
             }
         }
         // In the order the loader keeps them, so that it need not sort them.
@@ -822,7 +826,7 @@ size_t A64EmitX64::LoadImageCache(const u8* data, size_t size, const u8 key[16],
 
     cached_blocks.reserve(blocks.size());
     for (const auto& b : blocks) {
-        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, CachedBlock::Pending});
+        cached_blocks.push_back(CachedBlock{b.desc, begin_u + b.off, b.size, b.guest_bytes, b.writes_flags_first != 0, CachedBlock::Pending});
     }
     const auto by_pc = [](const CachedBlock& a, const CachedBlock& b) { return CachedPC(a) < CachedPC(b); };
     if (!std::is_sorted(cached_blocks.begin(), cached_blocks.end(), by_pc)) {
@@ -903,15 +907,18 @@ CodePtr A64EmitX64::ActivateCachedBlock(IR::LocationDescriptor location) {
         const IR::LocationDescriptor target{l->target};
         CodePtr site = reinterpret_cast<CodePtr>(l->site);
         patch_information.Add(target, PatchInformation::REL32, site, l->stub);
-        if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
-            WriteRel32(site, t->second.entrypoint, l->stub);
+        if (const CodePtr to = LinkedTo(target)) {
+            WriteRel32(site, to, l->stub);
         }
     }
     // Then the block itself, which links every exit to it.
     Patch(location, ep);
+    if (it->writes_flags_first) {
+        Patch(WithoutFlags(location), ep);
+    }
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, it->size, 1, it->guest_bytes, it->writes_flags_first}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -947,14 +954,17 @@ CodePtr A64EmitX64::ActivateRegionBlock(IR::LocationDescriptor location, u64 pc)
         const IR::LocationDescriptor target{l->target};
         CodePtr site = reinterpret_cast<CodePtr>(r->base + l->site_off);
         patch_information.Add(target, PatchInformation::REL32, site, l->stub);
-        if (const auto t = block_descriptors.find(target); t != block_descriptors.end()) {
-            WriteRel32(site, t->second.entrypoint, l->stub);
+        if (const CodePtr to = LinkedTo(target)) {
+            WriteRel32(site, to, l->stub);
         }
     }
     Patch(location, ep);
+    if (b->writes_flags_first) {
+        Patch(WithoutFlags(location), ep);
+    }
     code.DisableWriting();
     code.SetCodePtr(save_code_ptr);
-    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes}});
+    block_descriptors.insert({location, BlockDescriptor{ep, b->size, 1, b->guest_bytes, b->writes_flags_first}});
     lf_map.Set(location.Value(), ep);
     return ep;
 }
@@ -1000,7 +1010,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '5'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '0', '6'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1123,7 +1133,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
 
         struct Candidate {
             u64 desc;
-            u32 off, size, guest_bytes;
+            u32 off, size, guest_bytes, writes_flags_first;
             bool keep;
         };
         std::vector<Candidate> cands;
@@ -1132,7 +1142,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
             if (!bd.persistable || ep < lo_u || ep + bd.size > lo_u + size) {
                 continue;
             }
-            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), true});
+            cands.push_back({loc.Value(), static_cast<u32>(ep - lo_u), bd.size, std::max<u32>(bd.guest_bytes, 4), bd.writes_flags_first, true});
         }
         if (cands.empty()) {
             return 0;
@@ -1233,7 +1243,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         for (const auto& c : cands) {
             if (c.keep) {
                 std::memcpy(slab.data() + c.off, lo + c.off, c.size);
-                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, 0});
+                blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, c.writes_flags_first});
                 const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{c.desc}}.PC();
                 guest_lo = std::min(guest_lo, pc);
                 guest_hi = std::max(guest_hi, pc + c.guest_bytes);
