@@ -99,6 +99,10 @@ public:
     /// configuration and host CPU features. Returns the bytes written, 0 when nothing was written.
     static std::size_t SaveImageCache(SharedCode& shared, std::FILE* f, const std::uint8_t key[16], std::uint64_t build_id,
                                       const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
+    /// Guest code in [lo, hi) will be in SaveImageCache's ranges. Once this was called, translations of all other code go
+    /// to another part of the cache, so that they leave no holes in the file, which would take memory in every process
+    /// that loads it. Only a hint: SaveImageCache decides by its ranges, and leaves out what it finds in the other part.
+    static void ExpectToSave(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
     /// Loads a file written by SaveImageCache into a shared cache that has not translated anything yet. None of the
     /// loaded blocks runs before ActivateCachedRange covers its guest code. Returns the blocks loaded, 0 when the file
     /// does not fit (other key, build or configuration, damaged), in which case the cache is unchanged.

@@ -386,7 +386,7 @@ void BlockOfCode::SelectImageArea() {
         return;
     }
     if (!in_overflow) {
-        main_end = getCurr<const u8*>();
+        main_end = MainCodeEnd();
     }
     SelectRegion(false);
     top_ = image_top;
@@ -506,6 +506,44 @@ void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
     ResetCold();
     SetCodePtr(code_begin);
+    in_second_part = false;
+    other_part = {second_part};
+}
+
+void BlockOfCode::SplitMainRegion() {
+    if (second_part || overflow_top || in_image) {
+        return;
+    }
+    const u8* const middle = main_top + ((main_max / 2) & ~size_t(0xFFF));
+    if (getCurr<const u8*>() < middle) {
+        second_part = middle;
+        other_part = {second_part};
+    }
+}
+
+size_t BlockOfCode::PartRemaining(bool second) const {
+    const u8* const cur = second == in_second_part ? getCurr<const u8*>() : other_part.cur;
+    const u8* const end = second ? main_top + main_max : second_part;
+    return cur < end ? static_cast<size_t>(end - cur) : 0;
+}
+
+void BlockOfCode::SelectPart(bool second) {
+    constexpr size_t kEnough = 2 << 20;  // for any block
+    if (!second_part || in_image) {
+        return;
+    }
+    if (PartRemaining(second) < kEnough && PartRemaining(!second) > PartRemaining(second)) {
+        second = !second;
+    }
+    if (second == in_second_part) {
+        return;
+    }
+    const Part to = other_part;
+    other_part = {getCurr<const u8*>(), cold_cur, cold_end};
+    in_second_part = second;
+    SetCodePtr(to.cur);
+    cold_cur = to.cold_cur;
+    cold_end = to.cold_end;
 }
 
 size_t BlockOfCode::SpaceRemaining() const {
@@ -516,6 +554,9 @@ size_t BlockOfCode::SpaceRemaining() const {
     }
     if (in_overflow) {  // x86Sim: the current slab
         return current_ptr < slab_hi ? static_cast<size_t>(slab_hi - current_ptr) : 0;
+    }
+    if (second_part) {
+        return std::max(PartRemaining(false), PartRemaining(true));
     }
     if (current_ptr >= &top_[maxSize_])
         return 0;
