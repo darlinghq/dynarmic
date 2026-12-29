@@ -153,6 +153,11 @@ public:
     /// and loaded by later ones. Loaded blocks stay unreachable until their guest range is activated.
     size_t SaveImageCache(std::FILE* f, const u8 key[16], u64 build_id, const std::vector<std::pair<u64, u64>>& ranges);
     size_t LoadImageCache(const u8* data, size_t size, const u8 key[16], u64 build_id);
+    /// Guest code that will be in SaveImageCache's ranges (Jit::ExpectToSave): from now on, translations of other code
+    /// go to another part of the code cache.
+    void ExpectToSave(u64 lo, u64 hi);
+    /// Before the block at pc is emitted: the part of the code cache it goes to
+    void SelectPartFor(u64 pc);
     size_t ActivateCachedRange(u64 lo, u64 hi);
     /// The armed loaded block for location, registered now; nullptr when there is none. Not while emitting.
     CodePtr ActivateCachedBlock(IR::LocationDescriptor location);
@@ -586,6 +591,7 @@ protected:
     bool region_blocks_armed = false;  // any, of any region
     u64 image_cache_growth = 0;
     u64 image_cache_end = 0;  // where the code of the last load or save ends
+    std::vector<std::pair<u64, u64>> expected_ranges;  // ExpectToSave: sorted, disjoint
     void ClearImageCache();
     bool DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_set<IR::LocationDescriptor>* registered);
     // The tables of the loaded blocks, for CachedBlockWaiting

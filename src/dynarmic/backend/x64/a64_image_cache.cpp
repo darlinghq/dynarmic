@@ -10,6 +10,10 @@
 // (reloc_entries), fastmem fault sites with their fallbacks, and block link sites (saved unlinked, linked again when the
 // blocks are activated). Loaded blocks are not reachable until the embedder activates their guest range, so code at an
 // address is only used once the embedder has checked that the same file is mapped there again.
+//
+// Code that keeps its offsets keeps the holes between it too, in every later file, and code between holes takes more
+// pages than it needs in every process that loads it. So what is not saved (generated code, a shared cache that has no
+// translations of its own yet) goes to another part of the cache, if the embedder says what will be saved (ExpectToSave).
 
 #include <algorithm>
 #include <cstddef>
@@ -325,6 +329,29 @@ bool A64EmitX64::DropCachedBlocks(u64 lo, u64 hi, bool armed_only, tsl::robin_se
 static bool InRanges(const std::vector<std::pair<u64, u64>>& ranges, u64 pc) {
     const auto it = std::upper_bound(ranges.begin(), ranges.end(), pc, [](u64 v, const std::pair<u64, u64>& r) { return v < r.first; });
     return it != ranges.begin() && pc < std::prev(it)->second;
+}
+
+void A64EmitX64::ExpectToSave(u64 lo, u64 hi) {
+    if (lo >= hi) {
+        return;
+    }
+    std::unique_lock lock{shared_mutex};
+    code.SplitMainRegion();
+    auto& v = expected_ranges;
+    // One range for it and those it overlaps or touches
+    const auto first = std::lower_bound(v.begin(), v.end(), lo, [](const std::pair<u64, u64>& r, u64 a) { return r.second < a; });
+    auto last = first;
+    for (; last != v.end() && last->first <= hi; ++last) {
+        lo = std::min(lo, last->first);
+        hi = std::max(hi, last->second);
+    }
+    v.insert(v.erase(first, last), {lo, hi});
+}
+
+void A64EmitX64::SelectPartFor(u64 pc) {
+    if (!expected_ranges.empty()) {
+        code.SelectPart(!InRanges(expected_ranges, pc));
+    }
 }
 
 u64 A64EmitX64::ImageCacheGrowth(const std::vector<std::pair<u64, u64>>& ranges) const {

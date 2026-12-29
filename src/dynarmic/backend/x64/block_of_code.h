@@ -226,7 +226,14 @@ public:
     size_t OverflowUsed() const;
     const u8* OverflowBase() const { return overflow_top; }
     /// x86Sim: end of the code written in the main region (getCurr() until the switch to the overflow region)
-    const u8* MainCodeEnd() const { return in_overflow || in_image ? main_end : getCurr<const u8*>(); }
+    /// (with two parts, of the first)
+    const u8* MainCodeEnd() const { return in_overflow || in_image ? main_end : in_second_part ? other_part.cur : getCurr<const u8*>(); }
+    /// The rest of the main region in two parts, each with code pointer and pages for rarely run code of its own: what is
+    /// emitted into one leaves no holes in the other. Does nothing with an overflow region.
+    void SplitMainRegion();
+    /// The part the next block goes to: this one, unless it is full and the other has more room. SpaceRemaining() is that
+    /// of the part with more of it.
+    void SelectPart(bool second);
     /// Image area (UserConfig::image_area_size): reserved directly below the main region, at the same distance from
     /// the prelude in every process, for regions of translations at fixed offsets (Jit::LoadImageRegion). Null when
     /// none was asked for or the range below the main region was taken.
@@ -318,6 +325,15 @@ private:
     const u8* cold_cur = nullptr;  // BeginCold
     const u8* cold_end = nullptr;
     const u8* hot_cur = nullptr;
+    struct Part {
+        const u8* cur = nullptr;
+        const u8* cold_cur = nullptr;
+        const u8* cold_end = nullptr;
+    };
+    size_t PartRemaining(bool second) const;
+    const u8* second_part = nullptr;  // where it begins (SplitMainRegion)
+    bool in_second_part = false;
+    Part other_part;  // the one not in use
     const u8* slab_lo = nullptr;  // the overflow slab in use
     const u8* slab_hi = nullptr;
     u8* image_top = nullptr;

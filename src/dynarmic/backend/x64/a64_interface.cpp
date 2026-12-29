@@ -295,6 +295,10 @@ std::size_t Jit::SaveImageCache(SharedCode& shared, std::FILE* f, const std::uin
     return shared.emitter.SaveImageCache(f, key, build_id, ranges);  // locks itself
 }
 
+void Jit::ExpectToSave(SharedCode& shared, std::uint64_t lo, std::uint64_t hi) {
+    shared.emitter.ExpectToSave(lo, hi);  // locks itself
+}
+
 std::size_t Jit::LoadImageCache(SharedCode& shared, const std::uint8_t* data, std::size_t size,
                                 const std::uint8_t key[16], std::uint64_t build_id) {
     std::unique_lock lock{shared.mutex()};
@@ -1024,6 +1028,7 @@ private:
             }
 
             constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+            emitter.SelectPartFor(A64::LocationDescriptor{current_location}.PC());
             const bool first_overflow = !block_of_code.InOverflow();
             if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE && conf.shared_translations && block_of_code.SwitchToOverflow() && first_overflow) {
                 // x86Sim: a large AOT image leaves little of the cache for this process's own code; new code goes on in
