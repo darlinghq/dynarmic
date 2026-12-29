@@ -328,6 +328,10 @@ bool Jit::BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::ui
     return shared.emitter.BeginImageRegion(region_off, region_size, pool_off, pool_size);
 }
 
+std::size_t Jit::ExtendImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id) {
+    return shared.emitter.ExtendImageRegion(fd, offset, key, build_id);
+}
+
 std::uint64_t Jit::ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used) {
     std::unique_lock lock{shared.emitter.shared_mutex};
     if (pool_used) {

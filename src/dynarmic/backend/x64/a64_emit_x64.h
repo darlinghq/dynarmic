@@ -168,6 +168,7 @@ public:
     /// Image regions (Jit::BeginImageRegion and friends): code at a fixed offset of the image area, saved and loaded
     /// on its own, with its constants in a slice of the constant pool.
     bool BeginImageRegion(u64 region_off, u64 region_size, u64 pool_off, u64 pool_size);
+    size_t ExtendImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id);
     u64 ImageRegionUsed() const;
     size_t SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id);
     void EndImageRegion();
@@ -490,6 +491,7 @@ protected:
     std::set<u64> do_not_inline_atomic;
     // The restart sites of the blocks loaded from an image cache, sorted by host offset from loaded_sites_base: searched on
     // a fault (FindAtomicRestart) instead of being inserted into the map above one by one when the file is loaded.
+public:
     struct LoadedMarker {
         u32 site_off, inst;
         u64 block_desc;
@@ -498,6 +500,7 @@ protected:
         u32 site_off, pad;
         u64 block_desc, instruction_desc;
     };
+protected:
     u64 loaded_sites_base = 0;
     std::vector<LoadedRestart> loaded_restarts;
     // A loaded image region: its code is mapped from the file (pages are read when they run, and shared with other
@@ -551,12 +554,15 @@ protected:
     CodePtr ActivateRegionBlock(IR::LocationDescriptor location, u64 pc);
     bool InImageRegion(u64 desc);
     void UnloadImageRegions();
+    // The callbacks of a region file's fastmem fallback classes in this process, or nothing when one is unknown.
+    std::optional<std::vector<u64>> RegionCallbacks(int fd, u64 offset, size_t n) const;
     // The host values code in the image area loads from the prelude (GenImageSlots), by RelocKind
     u64* image_slots = nullptr;
     // Relocations of code emitted into the image area (host address of the immediate)
     std::vector<std::pair<u64, RelocKind>> image_relocs;
     // The image region code is being emitted into (BeginImageRegion), or null
     const u8* image_region_begin = nullptr;
+    u64 image_region_mapped = 0;  // bytes at its start that ExtendImageRegion mapped from a file
     u64 image_region_pool_off = 0;
     std::optional<DoNotFastmemMarker> FindRecompileMarker(u64 rip) const;
     std::optional<std::pair<IR::LocationDescriptor, IR::LocationDescriptor>> FindAtomicRestart(u64 rip) const;

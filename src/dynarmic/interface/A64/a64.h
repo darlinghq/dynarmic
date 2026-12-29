@@ -127,6 +127,12 @@ public:
     /// the cache has. Only for a builder whose Jits do not run. False when the ranges do not fit.
     static bool BeginImageRegion(SharedCode& shared, std::uint64_t region_off, std::uint64_t region_size,
                                  std::uint64_t pool_off, std::uint64_t pool_size);
+    /// Continues a region that SaveImageRegion wrote: right after BeginImageRegion with the same offsets, takes over the
+    /// blocks of the file open as fd (from offset on), so that only new blocks are translated and what SaveImageRegion
+    /// writes next has both. Jumps of the old blocks to new ones are linked. The old code is mapped from the file, which
+    /// must not change until EndImageRegion. Returns the blocks taken over, or 0, with the region left empty, when the
+    /// file does not fit (as for LoadImageRegion) or needs more than the region has.
+    static std::size_t ExtendImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id);
     /// Bytes of the region in use (and of its pool slice, when pool_used is given).
     static std::uint64_t ImageRegionUsed(SharedCode& shared, std::uint64_t* pool_used = nullptr);
     /// Writes the region's persistable blocks to f, at its current position, which must be a multiple of the page size

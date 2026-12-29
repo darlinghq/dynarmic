@@ -50,6 +50,9 @@ public:
     /// Bytes of the current slice in use.
     size_t SliceUsed() const { return (insertion_point - slice_start) * align_size; }
     void EndSlice();
+    /// The current slice, still empty, starts with the constants of an earlier one at the same place. False when it is too
+    /// small for them.
+    bool ContinueSlice(const u8* data, size_t size_bytes);
     bool InSlice() const { return in_slice; }
     /// Copies a slice saved with its code back into the pool (the lookup of other code is not changed).
     void RestoreSlice(size_t offset_bytes, const u8* data, size_t size_bytes);

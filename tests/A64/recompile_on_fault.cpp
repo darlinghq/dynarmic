@@ -215,3 +215,30 @@ TEST_CASE("Recompile on a fault: blocks of an image region", "[a64][recompile-on
         CheckRecompiled(process, Block(b));
     }
 }
+
+TEST_CASE("Recompile on a fault: blocks of an image region that was extended", "[a64][recompile-on-fault]") {
+    const auto code = Code();
+    File f{std::tmpfile(), &std::fclose};
+    for (size_t part = 0; part < 3; part++) {
+        Process builder{code};
+        u64 area = 0, pool_begin = 0, pool_end = 0;
+        A64::Jit::ImageAreaLayout(*builder.shared, area, pool_begin, pool_end);
+        REQUIRE(A64::Jit::BeginImageRegion(*builder.shared, 0, 8 << 20, pool_begin, 0x10000));
+        REQUIRE((part == 0 || A64::Jit::ExtendImageRegion(*builder.shared, fileno(f.get()), 0, kKey, 1) > 0));
+        std::vector<u64> successors;
+        for (size_t b = part; b < kBlocks; b += 3) {
+            REQUIRE(builder.jit->PretranslateCollect(Block(b), successors));
+        }
+        File next{std::tmpfile(), &std::fclose};
+        REQUIRE(A64::Jit::SaveImageRegion(*builder.shared, next.get(), kKey, 1) > 0);
+        REQUIRE(std::fflush(next.get()) == 0);
+        A64::Jit::EndImageRegion(*builder.shared);
+        f = std::move(next);
+    }
+    Process process{code};
+    REQUIRE(A64::Jit::LoadImageRegion(*process.shared, fileno(f.get()), 0, kKey, 1) == kBlocks);
+    REQUIRE(A64::Jit::ActivateCachedRange(*process.shared, kCode, kCode + code.size() * 4) > 0);
+    for (const size_t b : {size_t{0}, size_t{1}, size_t{2}, kBlocks / 2, kBlocks - 1}) {
+        CheckRecompiled(process, Block(b));
+    }
+}

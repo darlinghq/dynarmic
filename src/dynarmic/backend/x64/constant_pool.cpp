@@ -50,6 +50,18 @@ void ConstantPool::BeginSlice(size_t offset_bytes, size_t size_bytes) {
     in_slice = true;
 }
 
+bool ConstantPool::ContinueSlice(const u8* data, size_t size_bytes) {
+    ASSERT(in_slice && insertion_point == slice_start && size_bytes % align_size == 0);
+    if (size_bytes / align_size > limit - slice_start) {
+        return false;
+    }
+    std::memcpy(&pool[slice_start], data, size_bytes);
+    for (insertion_point += size_bytes / align_size; auto& constant : pool.subspan(slice_start, size_bytes / align_size)) {
+        constant_info.insert({constant, &constant});
+    }
+    return true;
+}
+
 void ConstantPool::EndSlice() {
     if (!in_slice) {
         return;
