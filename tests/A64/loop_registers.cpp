@@ -632,7 +632,9 @@ TEST_CASE("Loop registers: registers that change at a stop", "[a64][loop-registe
         step = ++changes * 3 + 1;
         s.regs[4] = step;
         s.regs[5] = sum = changes * 1000;
-        s.regs[23] -= 7;
+        if (s.regs[23] > 7) {  // (it may be past the loop already, or in one of its last rounds)
+            s.regs[23] -= 7;
+        }
         left = s.regs[23];
     });
     stop = true;

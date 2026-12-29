@@ -200,7 +200,7 @@ TEST_CASE("Image region: the block at a host address", "[a64][image-region]") {
         u32 off, size, guest_bytes, writes_flags_first;
     };
     std::array<Block, kBlocks> blocks;
-    REQUIRE(pread(fileno(file.get()), blocks.data(), sizeof blocks, 8 + 16 + 20 * 8) == sizeof blocks);
+    REQUIRE(pread(fileno(file.get()), blocks.data(), sizeof blocks, 8 + 16 + 21 * 8) == sizeof blocks);
     const u64 code = MappedCode(file).address;
     size_t found = 0;
     for (u64 off = 0; off < 0x4000; off++) {
@@ -490,7 +490,7 @@ TEST_CASE("Image region: damaged files", "[a64][image-region]") {
         CAPTURE(size);
         refused({data.begin(), data.begin() + static_cast<ptrdiff_t>(size)});
     }
-    constexpr size_t kHeader = 8 + 16 + 20 * 8;
+    constexpr size_t kHeader = 8 + 16 + 21 * 8;
     for (size_t i = 0; i < kHeader; i++) {
         CAPTURE(i);
         auto bytes = data;

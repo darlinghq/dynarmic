@@ -1176,7 +1176,7 @@ void A64EmitX64::CurrentRelocBases(u64* b) const {
 
 namespace {
 
-constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '1', '0'};
+constexpr char kRegionMagic[8] = {'A', '6', '4', 'R', 'E', 'G', '1', '1'};
 constexpr u64 kPage = 4096;
 
 struct RegionHeader {
@@ -1195,8 +1195,9 @@ struct RegionHeader {
     u64 guest_lo, guest_hi;
     u64 max_guest_bytes;
     // Table counts, in file order: blocks, links, fastmem callback classes, fastmem sites, markers, restarts. Then
-    // the blocks' indices, sorted by offset.
-    u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts;
+    // the blocks' indices, sorted by offset. After the pool slice, only for ExtendImageRegion: the links whose targets
+    // the file does not have.
+    u64 n_blocks, n_links, n_fm_classes, n_fastmem, n_markers, n_restarts, n_open_links;
     u64 header_hash;
 };
 
@@ -1207,6 +1208,44 @@ struct FmClass {
     u8 vaddr_idx, value_idx, pad[2];
 };
 static_assert(sizeof(FmClass) == 8);
+
+// The size of the tables that a process uses, 0 when the counts cannot be right. Each is bounded first so that the sum
+// cannot wrap.
+u64 TablesSize(const RegionHeader& hdr, u64 file_size) {
+    constexpr u64 kMaxCount = u64{1} << 32;
+    if (hdr.n_blocks == 0 || hdr.n_blocks > kMaxCount || hdr.n_links > kMaxCount || hdr.n_fm_classes > FastmemTable::kLoadedResume ||
+        hdr.n_fastmem > kMaxCount || hdr.n_markers > kMaxCount || hdr.n_restarts > kMaxCount || hdr.pool_used > kMaxCount || hdr.n_open_links > kMaxCount) {
+        return 0;
+    }
+    const u64 size = hdr.n_blocks * sizeof(A64EmitX64::RegionBlock) + hdr.n_links * sizeof(A64EmitX64::RegionLink) + hdr.n_fm_classes * sizeof(FmClass) +
+                     hdr.n_fastmem * sizeof(FastmemTable::StaticEntry) + hdr.n_markers * sizeof(A64EmitX64::LoadedMarker) +
+                     hdr.n_restarts * sizeof(A64EmitX64::LoadedRestart) + hdr.n_blocks * sizeof(u32);
+    if (hdr.code_file_off % kPage != 0 || hdr.code_file_off < sizeof hdr + size + hdr.pool_used + hdr.n_open_links * sizeof(A64EmitX64::RegionLink) ||
+        hdr.code_size == 0 || hdr.code_size > 0xFFFFFFFFu || hdr.code_file_off > file_size || hdr.code_size != file_size - hdr.code_file_off ||
+        hdr.guest_lo >= hdr.guest_hi || hdr.max_guest_bytes == 0 || hdr.max_guest_bytes > 0xFFFFFFFFu) {
+        return 0;
+    }
+    return size;
+}
+
+// Reads the header of the region file at offset of fd. Returns the size of its tables, 0 when it is not one for this key,
+// build and host.
+u64 ReadRegionHeader(int fd, u64 offset, const u8 key[16], u64 build_id, RegionHeader& hdr) {
+    struct stat st;
+    if (offset % kPage != 0 || fstat(fd, &st) != 0 || static_cast<u64>(st.st_size) < offset || static_cast<u64>(st.st_size) - offset < sizeof hdr ||
+        pread(fd, &hdr, sizeof hdr, static_cast<off_t>(offset)) != static_cast<ssize_t>(sizeof hdr) ||
+        std::memcmp(hdr.magic, kRegionMagic, 8) != 0 || std::memcmp(hdr.key, key, 16) != 0 || hdr.build_id != build_id ||
+        hdr.host_features != static_cast<u64>(GetHostFeatures()) ||
+        hdr.header_hash != Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash))) {
+        return 0;
+    }
+    return TablesSize(hdr, static_cast<u64>(st.st_size) - offset);
+}
+
+// Anonymous reserved memory again in place of a file's pages
+void ReserveAgain(u64 base, u64 size) {
+    mmap(reinterpret_cast<void*>(base), size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+}
 
 static_assert(sizeof(A64EmitX64::RegionBlock) == 24 && sizeof(A64EmitX64::RegionLink) == 16);
 static_assert(sizeof(FastmemTable::StaticEntry) == 8);
@@ -1236,9 +1275,7 @@ A64EmitX64::LoadedRegion* A64EmitX64::RegionForGuest(u64 pc) {
 
 void A64EmitX64::UnloadImageRegions() {
     for (auto& r : loaded_regions) {
-        // Anonymous reserved memory again in place of the file's pages
-        mmap(reinterpret_cast<void*>(r.base), r.mapped, PROT_READ | PROT_WRITE | PROT_EXEC,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        ReserveAgain(r.base, r.mapped);
         munmap(r.tables, r.tables_size);
     }
     loaded_regions.clear();
@@ -1279,7 +1316,131 @@ void A64EmitX64::EndImageRegion() {
     ClearCache();
     code.SetImageLimit(code.ImageAreaBase() + code.ImageAreaSize());
     code.ClearCache();
+    if (image_region_mapped) {
+        ReserveAgain(reinterpret_cast<u64>(image_region_begin), image_region_mapped);
+        image_region_mapped = 0;
+    }
     image_region_begin = nullptr;
+}
+
+std::optional<std::vector<u64>> A64EmitX64::RegionCallbacks(int fd, u64 offset, size_t n) const {
+    std::vector<FmClass> classes(n);
+    if (n && pread(fd, classes.data(), n * sizeof(FmClass), static_cast<off_t>(offset)) != static_cast<ssize_t>(n * sizeof(FmClass))) {
+        return std::nullopt;
+    }
+    std::vector<u64> callbacks;
+    callbacks.reserve(n);
+    for (const auto& k : classes) {
+        if (k.kind > kFallbackExclusiveWrite) {
+            return std::nullopt;
+        }
+        const auto& map = k.kind == kFallbackRead ? read_fallbacks : k.kind == kFallbackWrite ? write_fallbacks : exclusive_write_fallbacks;
+        const auto it = map.find(std::make_tuple(k.ordered != 0, static_cast<size_t>(k.bitsize), static_cast<int>(k.vaddr_idx), static_cast<int>(k.value_idx)));
+        if (it == map.end()) {
+            return std::nullopt;
+        }
+        callbacks.push_back(reinterpret_cast<u64>(it->second));
+    }
+    return callbacks;
+}
+
+size_t A64EmitX64::ExtendImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id) {
+    RegionHeader hdr;
+    const u64 tables_size = code.HostCallStack() && image_slots ? ReadRegionHeader(fd, offset, key, build_id, hdr) : 0;
+    if (!tables_size) {
+        return 0;
+    }
+    std::unique_lock lock{shared_mutex};
+    const u8* const area = code.ImageAreaBase();
+    const u64 begin_u = reinterpret_cast<u64>(code.GetCodeBegin());
+    const u64 mapped = (hdr.code_size + kPage - 1) & ~(kPage - 1);
+    if (!image_region_begin || code.getCurr<const u8*>() != image_region_begin || !block_descriptors.empty() ||
+        hdr.prelude_size != begin_u - reinterpret_cast<u64>(code.getCode()) || hdr.layout_hash != PreludeLayoutHash() ||
+        hdr.image_distance != begin_u - reinterpret_cast<u64>(area) || hdr.region_off != static_cast<u64>(image_region_begin - area) ||
+        hdr.pool_off != image_region_pool_off || mapped > code.SpaceRemaining()) {
+        return 0;
+    }
+    const auto callbacks = RegionCallbacks(fd, offset + sizeof hdr + hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink), static_cast<size_t>(hdr.n_fm_classes));
+    if (!callbacks) {
+        return 0;
+    }
+    const size_t map_size = static_cast<size_t>(hdr.code_file_off);
+    void* const tables = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(offset));
+    if (tables == MAP_FAILED) {
+        return 0;
+    }
+    SCOPE_EXIT {
+        munmap(tables, map_size);
+    };
+    const u8* p = static_cast<const u8*>(tables) + sizeof hdr;
+    const auto take = [&p]<typename T>(const T*& first, u64 n) {
+        first = reinterpret_cast<const T*>(p);
+        p += n * sizeof(T);
+    };
+    const RegionBlock* blocks;
+    const RegionLink *links, *open_links;
+    const FmClass* classes;
+    const FastmemTable::StaticEntry* fastmem;
+    const LoadedMarker* markers;
+    const LoadedRestart* restarts;
+    const u32* by_offset;
+    const u8* constants;
+    take(blocks, hdr.n_blocks);
+    take(links, hdr.n_links);
+    take(classes, hdr.n_fm_classes);
+    take(fastmem, hdr.n_fastmem);
+    take(markers, hdr.n_markers);
+    take(restarts, hdr.n_restarts);
+    take(by_offset, hdr.n_blocks);
+    take(constants, hdr.pool_used);
+    take(open_links, hdr.n_open_links);
+    // What a table names has to be in the code: links are written to, and the next file has copies of the blocks.
+    const auto outside = [&](u64 off, u64 size) { return off > hdr.code_size || size > hdr.code_size - off; };
+    const auto bad_link = [&](const RegionLink& l) { return outside(l.site_off, 4) || outside(static_cast<u64>(s64{l.site_off} + l.stub), 1); };
+    if (std::any_of(blocks, blocks + hdr.n_blocks, [&](const auto& b) { return outside(b.off, b.size); }) ||
+        std::any_of(links, links + hdr.n_links, bad_link) || std::any_of(open_links, open_links + hdr.n_open_links, bad_link) ||
+        std::any_of(fastmem, fastmem + hdr.n_fastmem, [&](const auto& e) { return outside(e.off, e.delta) || (e.cb != FastmemTable::kLoadedResume && e.cb >= callbacks->size()); }) ||
+        std::any_of(markers, markers + hdr.n_markers, [&](const auto& m) { return outside(m.site_off, 1); }) ||
+        std::any_of(restarts, restarts + hdr.n_restarts, [&](const auto& r) { return outside(r.site_off, 1); })) {
+        return 0;
+    }
+    code.EnableWriting();
+    SCOPE_EXIT {
+        code.DisableWriting();
+    };
+    if (!code.GetConstantPool().ContinueSlice(constants, static_cast<size_t>(hdr.pool_used))) {
+        return 0;
+    }
+    const u64 base = reinterpret_cast<u64>(image_region_begin);
+    image_region_mapped = mapped;
+    if (mmap(reinterpret_cast<void*>(base), static_cast<size_t>(mapped), PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd,
+             static_cast<off_t>(offset + hdr.code_file_off)) == MAP_FAILED) {
+        ReserveAgain(base, mapped);
+        image_region_mapped = 0;
+        return 0;
+    }
+    for (const RegionBlock* b = blocks; b != blocks + hdr.n_blocks; ++b) {
+        block_descriptors.insert({IR::LocationDescriptor{b->desc}, BlockDescriptor{reinterpret_cast<CodePtr>(base + b->off), b->size, 1, b->guest_bytes, b->writes_flags_first}});
+    }
+    for (const RegionLink* l = links; l != links + hdr.n_links; ++l) {
+        patch_information.Add(IR::LocationDescriptor{l->target}, PatchInformation::REL32, reinterpret_cast<CodePtr>(base + l->site_off), l->stub);
+    }
+    for (const RegionLink* l = open_links; l != open_links + hdr.n_open_links; ++l) {
+        patch_information.Add(IR::LocationDescriptor{l->target}, PatchInformation::REL32, reinterpret_cast<CodePtr>(base + l->site_off), l->stub);
+    }
+    for (const auto* e = fastmem; e != fastmem + hdr.n_fastmem; ++e) {
+        const u64 fault = base + e->off, resume = fault + e->delta;
+        fastmem_patch_info.emplace(fault, FastmemPatchInfo{resume, e->cb == FastmemTable::kLoadedResume ? resume : (*callbacks)[e->cb]});
+    }
+    for (const LoadedMarker* m = markers; m != markers + hdr.n_markers; ++m) {
+        fastmem_recompile_markers.Append(base + m->site_off, {m->block_desc, m->inst});
+    }
+    for (const LoadedRestart* r = restarts; r != restarts + hdr.n_restarts; ++r) {
+        atomic_restart_sites.emplace(base + r->site_off, std::make_pair(IR::LocationDescriptor{r->block_desc}, IR::LocationDescriptor{r->instruction_desc}));
+    }
+    code.SetCodePtr(reinterpret_cast<CodePtr>(base + hdr.code_size));
+    code.ResetCold();
+    return static_cast<size_t>(hdr.n_blocks);
 }
 
 size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id) {
@@ -1287,11 +1448,10 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         return 0;
     }
     RegionHeader hdr{};
-    std::vector<u8> tables;
-    std::vector<u8> slab;
+    std::vector<std::pair<u32, u32>> parts;  // of the code, as [from, to): what is between them is not saved
+    std::unique_lock lock{shared_mutex};
+    const u8* const lo = image_region_begin;
     {
-        std::unique_lock lock{shared_mutex};
-        const u8* const lo = image_region_begin;
         const u8* const hi = code.getCurr<const u8*>();
         if (!lo || hi <= lo || !code.InImageArea(hi - 1)) {
             return 0;
@@ -1405,12 +1565,11 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         });
 
         const auto kept = [&cands](u32 c) { return cands[c].keep; };
-        slab.assign(static_cast<size_t>(size), 0xCC);
         std::vector<RegionBlock> blocks;
         u64 guest_lo = ~u64{0}, guest_hi = 0, max_guest = 0;
         for (const auto& c : cands) {
             if (c.keep) {
-                std::memcpy(slab.data() + c.off, lo + c.off, c.size);
+                parts.emplace_back(c.off, c.off + c.size);
                 blocks.push_back(RegionBlock{c.desc, c.off, c.size, c.guest_bytes, c.writes_flags_first});
                 const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{c.desc}}.PC();
                 guest_lo = std::min(guest_lo, pc);
@@ -1425,7 +1584,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         for (const auto& [c, l] : links) {
             if (kept(c)) {
                 const auto [from, to] = ColdCode(lo + l.site_off + l.stub);
-                std::memcpy(slab.data() + (from - lo), from, static_cast<size_t>(to - from));
+                parts.emplace_back(static_cast<u32>(from - lo), static_cast<u32>(to - lo));
             }
         }
         // Jumps between the blocks are finished here. The others go to their stubs, in every process.
@@ -1435,22 +1594,27 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
                 targets.emplace(c.desc, &c);
             }
         }
-        std::vector<RegionLink> out_links;
+        std::vector<RegionLink> out_links, open_links;
+        code.EnableWriting();
         for (const auto& [c, l] : links) {
             if (!kept(c)) {
                 continue;
             }
+            const CodePtr link = lo + l.site_off;
             const auto to = targets.find(l.target & ~kWithoutFlags);
             if (to == targets.end() || ((l.target & kWithoutFlags) != 0 && !to->second->writes_flags_first)) {
-                UnlinkIn(slab.data(), l);
+                WriteRel32(link, nullptr, l.stub);
+                open_links.push_back(l);
                 continue;
             }
-            const u8* const site = slab.data() + l.site_off;
-            const u32 loads = LoopLoads(site, slab.data() + to->second->off, site + l.stub);
-            const s32 rel32 = static_cast<s32>(s64{to->second->off} + loads - (s64{l.site_off} + 4));
-            std::memcpy(slab.data() + l.site_off, &rel32, sizeof rel32);
+            WriteRel32(link, lo + to->second->off, l.stub);
             out_links.push_back(l);
         }
+        code.DisableWriting();
+        // Large, and done with: what follows needs room for the tables.
+        const auto release = [](auto& v) { std::decay_t<decltype(v)>{}.swap(v); };
+        release(links);
+        release(targets);
         const auto by_pc = [](const RegionBlock& a, const RegionBlock& b) {
             const u64 pa = A64::LocationDescriptor{IR::LocationDescriptor{a.desc}}.PC();
             const u64 pb = A64::LocationDescriptor{IR::LocationDescriptor{b.desc}}.PC();
@@ -1460,13 +1624,16 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         std::vector<u32> by_offset(blocks.size());
         std::iota(by_offset.begin(), by_offset.end(), 0);
         std::sort(by_offset.begin(), by_offset.end(), [&](u32 a, u32 b) { return blocks[a].off < blocks[b].off; });
-        std::sort(out_links.begin(), out_links.end(), [](const RegionLink& a, const RegionLink& b) { return a.target != b.target ? a.target < b.target : a.site_off < b.site_off; });
+        for (auto* const l : {&out_links, &open_links}) {
+            std::sort(l->begin(), l->end(), [](const RegionLink& a, const RegionLink& b) { return a.target != b.target ? a.target < b.target : a.site_off < b.site_off; });
+        }
         std::vector<FastmemTable::StaticEntry> fms;
         for (const auto& [c, e] : fm_sites) {
             if (kept(c)) {
                 fms.push_back(e);
             }
         }
+        release(fm_sites);
         std::sort(fms.begin(), fms.end(), [](const FastmemTable::StaticEntry& a, const FastmemTable::StaticEntry& b) { return a.off < b.off; });
         std::vector<LoadedMarker> markers;
         for (const auto& [c, m] : marker_sites) {
@@ -1474,6 +1641,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
                 markers.push_back(m);
             }
         }
+        release(marker_sites);
         std::sort(markers.begin(), markers.end(), [](const LoadedMarker& a, const LoadedMarker& b) { return a.site_off < b.site_off; });
         std::vector<LoadedRestart> restarts;
         for (const auto& [c, r] : restart_sites) {
@@ -1484,17 +1652,18 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         std::sort(restarts.begin(), restarts.end(), [](const LoadedRestart& a, const LoadedRestart& b) { return a.site_off < b.site_off; });
 
         const size_t pool_used = code.GetConstantPool().SliceUsed();
-        const auto put = [&tables](const void* p, size_t n) {
-            tables.insert(tables.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n);
+        const std::pair<const void*, size_t> tables[] = {
+            {blocks.data(), blocks.size() * sizeof(RegionBlock)},
+            {out_links.data(), out_links.size() * sizeof(RegionLink)},
+            {classes.data(), classes.size() * sizeof(FmClass)},
+            {fms.data(), fms.size() * sizeof(FastmemTable::StaticEntry)},
+            {markers.data(), markers.size() * sizeof(LoadedMarker)},
+            {restarts.data(), restarts.size() * sizeof(LoadedRestart)},
+            {by_offset.data(), by_offset.size() * sizeof(u32)},
+            {code.GetConstantPoolData() + image_region_pool_off, pool_used},
+            {open_links.data(), open_links.size() * sizeof(RegionLink)},
         };
-        put(blocks.data(), blocks.size() * sizeof(RegionBlock));
-        put(out_links.data(), out_links.size() * sizeof(RegionLink));
-        put(classes.data(), classes.size() * sizeof(FmClass));
-        put(fms.data(), fms.size() * sizeof(FastmemTable::StaticEntry));
-        put(markers.data(), markers.size() * sizeof(LoadedMarker));
-        put(restarts.data(), restarts.size() * sizeof(LoadedRestart));
-        put(by_offset.data(), by_offset.size() * sizeof(u32));
-        put(code.GetConstantPoolData() + image_region_pool_off, pool_used);
+        const u64 tables_size = std::accumulate(std::begin(tables), std::end(tables), u64{0}, [](u64 sum, const auto& table) { return sum + table.second; });
 
         std::memcpy(hdr.magic, kRegionMagic, 8);
         std::memcpy(hdr.key, key, 16);
@@ -1505,7 +1674,7 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         hdr.image_distance = reinterpret_cast<u64>(code.GetCodeBegin()) - reinterpret_cast<u64>(code.ImageAreaBase());
         hdr.region_off = lo_u - reinterpret_cast<u64>(code.ImageAreaBase());
         hdr.code_size = size;
-        hdr.code_file_off = (sizeof hdr + tables.size() + kPage - 1) & ~(kPage - 1);
+        hdr.code_file_off = (sizeof hdr + tables_size + kPage - 1) & ~(kPage - 1);
         hdr.pool_off = image_region_pool_off;
         hdr.pool_used = pool_used;
         hdr.guest_lo = guest_lo;
@@ -1517,44 +1686,38 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
         hdr.n_fastmem = fms.size();
         hdr.n_markers = markers.size();
         hdr.n_restarts = restarts.size();
+        hdr.n_open_links = open_links.size();
+        hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash));
+        const std::vector<u8> padding(static_cast<size_t>(hdr.code_file_off - sizeof hdr - tables_size));
+        const auto write = [f](const void* data, size_t size) { return size == 0 || std::fwrite(data, 1, size, f) == size; };
+        if (!write(&hdr, sizeof hdr) || !std::all_of(std::begin(tables), std::end(tables), [&](const auto& table) { return write(table.first, table.second); }) ||
+            !write(padding.data(), padding.size())) {
+            return 0;
+        }
     }
-    hdr.header_hash = Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash));
-    tables.resize(static_cast<size_t>(hdr.code_file_off - sizeof hdr), 0);
-    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || std::fwrite(tables.data(), 1, tables.size(), f) != tables.size() ||
-        std::fwrite(slab.data(), 1, slab.size(), f) != slab.size()) {
-        return 0;
+    std::sort(parts.begin(), parts.end());
+    std::vector<u8> piece;
+    for (u64 at = 0, next = 0; at < hdr.code_size; at += piece.size()) {
+        piece.assign(static_cast<size_t>(std::min<u64>(u64{1} << 20, hdr.code_size - at)), 0xCC);
+        const u64 end = at + piece.size();
+        for (u64 i = next; i < parts.size() && parts[i].first < end; i++) {
+            const u64 from = std::max<u64>(parts[i].first, at), to = std::min<u64>(parts[i].second, end);
+            if (from < to) {
+                std::memcpy(piece.data() + (from - at), lo + from, static_cast<size_t>(to - from));
+            }
+            next += i == next && parts[i].second <= end;
+        }
+        if (std::fwrite(piece.data(), 1, piece.size(), f) != piece.size()) {
+            return 0;
+        }
     }
-    return static_cast<size_t>(hdr.code_file_off + slab.size());
+    return static_cast<size_t>(hdr.code_file_off + hdr.code_size);
 }
 
 size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id) {
-    struct stat st;
-    if (!code.HostCallStack() || !image_slots || offset % kPage != 0 || fstat(fd, &st) != 0 ||
-        static_cast<u64>(st.st_size) < offset || static_cast<u64>(st.st_size) - offset < sizeof(RegionHeader)) {
-        return 0;
-    }
-    const u64 file_size = static_cast<u64>(st.st_size) - offset;
     RegionHeader hdr;
-    if (pread(fd, &hdr, sizeof hdr, static_cast<off_t>(offset)) != static_cast<ssize_t>(sizeof hdr)) {
-        return 0;
-    }
-    if (std::memcmp(hdr.magic, kRegionMagic, 8) != 0 || std::memcmp(hdr.key, key, 16) != 0 || hdr.build_id != build_id ||
-        hdr.host_features != static_cast<u64>(GetHostFeatures()) ||
-        hdr.header_hash != Hash(reinterpret_cast<const u8*>(&hdr), offsetof(RegionHeader, header_hash))) {
-        return 0;
-    }
-    // The tables' sizes, each count bounded first so that the sum cannot wrap.
-    constexpr u64 kMaxCount = u64{1} << 32;
-    if (hdr.n_blocks == 0 || hdr.n_blocks > kMaxCount || hdr.n_links > kMaxCount || hdr.n_fm_classes > FastmemTable::kLoadedResume ||
-        hdr.n_fastmem > kMaxCount || hdr.n_markers > kMaxCount || hdr.n_restarts > kMaxCount || hdr.pool_used > kMaxCount) {
-        return 0;
-    }
-    const u64 tables_size = hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink) + hdr.n_fm_classes * sizeof(FmClass) +
-                            hdr.n_fastmem * sizeof(FastmemTable::StaticEntry) + hdr.n_markers * sizeof(LoadedMarker) +
-                            hdr.n_restarts * sizeof(LoadedRestart) + hdr.n_blocks * sizeof(u32);
-    if (hdr.code_file_off % kPage != 0 || hdr.code_file_off < sizeof hdr + tables_size + hdr.pool_used ||
-        hdr.code_size == 0 || hdr.code_size > 0xFFFFFFFFu || hdr.code_file_off > file_size || hdr.code_size != file_size - hdr.code_file_off ||
-        hdr.guest_lo >= hdr.guest_hi || hdr.max_guest_bytes == 0 || hdr.max_guest_bytes > 0xFFFFFFFFu) {
+    const u64 tables_size = code.HostCallStack() && image_slots ? ReadRegionHeader(fd, offset, key, build_id, hdr) : 0;
+    if (!tables_size) {
         return 0;
     }
 
@@ -1579,23 +1742,9 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
         }
     }
     // The fastmem fallbacks the sites call, in this process.
-    std::vector<FmClass> classes(static_cast<size_t>(hdr.n_fm_classes));
-    const u64 classes_off = sizeof hdr + hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink);
-    if (!classes.empty() && pread(fd, classes.data(), classes.size() * sizeof(FmClass), static_cast<off_t>(offset + classes_off)) != static_cast<ssize_t>(classes.size() * sizeof(FmClass))) {
+    auto callbacks = RegionCallbacks(fd, offset + sizeof hdr + hdr.n_blocks * sizeof(RegionBlock) + hdr.n_links * sizeof(RegionLink), static_cast<size_t>(hdr.n_fm_classes));
+    if (!callbacks) {
         return 0;
-    }
-    std::vector<u64> callbacks;
-    callbacks.reserve(classes.size());
-    for (const auto& k : classes) {
-        if (k.kind > kFallbackExclusiveWrite) {
-            return 0;
-        }
-        const auto& map = k.kind == kFallbackRead ? read_fallbacks : k.kind == kFallbackWrite ? write_fallbacks : exclusive_write_fallbacks;
-        const auto it = map.find(std::make_tuple(k.ordered != 0, static_cast<size_t>(k.bitsize), static_cast<int>(k.vaddr_idx), static_cast<int>(k.value_idx)));
-        if (it == map.end()) {
-            return 0;
-        }
-        callbacks.push_back(reinterpret_cast<u64>(it->second));
     }
     std::vector<u8> pool_bytes(static_cast<size_t>(hdr.pool_used));
     if (!pool_bytes.empty() && pread(fd, pool_bytes.data(), pool_bytes.size(), static_cast<off_t>(offset + sizeof hdr + tables_size)) != static_cast<ssize_t>(pool_bytes.size())) {
@@ -1651,7 +1800,7 @@ size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 bui
     region.armed = std::make_unique<ArmedRanges>();
     region.tables = tables;
     region.tables_size = map_size;
-    fastmem_patch_info.AddRegion(base, hdr.code_size, fm, static_cast<size_t>(hdr.n_fastmem), std::move(callbacks));
+    fastmem_patch_info.AddRegion(base, hdr.code_size, fm, static_cast<size_t>(hdr.n_fastmem), std::move(*callbacks));
 
     const auto pos = std::upper_bound(loaded_regions.begin(), loaded_regions.end(), base, [](u64 b, const LoadedRegion& x) { return b < x.base; });
     loaded_regions.insert(pos, std::move(region));
