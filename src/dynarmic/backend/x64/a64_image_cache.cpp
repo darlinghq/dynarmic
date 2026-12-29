@@ -1394,7 +1394,14 @@ size_t A64EmitX64::ExtendImageRegion(int fd, u64 offset, const u8 key[16], u64 b
     take(by_offset, hdr.n_blocks);
     take(constants, hdr.pool_used);
     take(open_links, hdr.n_open_links);
-    if (std::any_of(fastmem, fastmem + hdr.n_fastmem, [&](const auto& e) { return e.cb != FastmemTable::kLoadedResume && e.cb >= callbacks->size(); })) {
+    // What a table names has to be in the code: links are written to, and the next file has copies of the blocks.
+    const auto outside = [&](u64 off, u64 size) { return off > hdr.code_size || size > hdr.code_size - off; };
+    const auto bad_link = [&](const RegionLink& l) { return outside(l.site_off, 4) || outside(static_cast<u64>(s64{l.site_off} + l.stub), 1); };
+    if (std::any_of(blocks, blocks + hdr.n_blocks, [&](const auto& b) { return outside(b.off, b.size); }) ||
+        std::any_of(links, links + hdr.n_links, bad_link) || std::any_of(open_links, open_links + hdr.n_open_links, bad_link) ||
+        std::any_of(fastmem, fastmem + hdr.n_fastmem, [&](const auto& e) { return outside(e.off, e.delta) || (e.cb != FastmemTable::kLoadedResume && e.cb >= callbacks->size()); }) ||
+        std::any_of(markers, markers + hdr.n_markers, [&](const auto& m) { return outside(m.site_off, 1); }) ||
+        std::any_of(restarts, restarts + hdr.n_restarts, [&](const auto& r) { return outside(r.site_off, 1); })) {
         return 0;
     }
     code.EnableWriting();

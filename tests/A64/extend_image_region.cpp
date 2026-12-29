@@ -250,6 +250,20 @@ TEST_CASE("Extended image region: a file that does not fit is refused, and the r
     REQUIRE(std::fwrite(bytes.data(), 1, bytes.size() - 1, cut.get()) == bytes.size() - 1);
     REQUIRE(std::fflush(cut.get()) == 0);
     REQUIRE(Extend(builder, cut) == 0);
+    // A block and a link outside of the code
+    const File first = Part(nullptr, 0);
+    const auto counts = Counts(first);
+    const size_t links = 8 + 16 + 21 * 8 + counts[0] * 24;
+    for (const size_t field : {links - counts[0] * 24 + 8, links + 8}) {
+        CAPTURE(field);
+        auto damaged = Bytes(first);
+        const u32 outside = 0xFFFFFFF0;
+        std::memcpy(&damaged[field], &outside, sizeof outside);
+        const File file{std::tmpfile(), &std::fclose};
+        REQUIRE(std::fwrite(damaged.data(), 1, damaged.size(), file.get()) == damaged.size());
+        REQUIRE(std::fflush(file.get()) == 0);
+        REQUIRE(Extend(builder, file) == 0);
+    }
     A64::Jit::EndImageRegion(*builder.shared);
     REQUIRE(builder.Begin(kRegion, 16));
     const size_t taken = Extend(builder, whole);  // the constants need more than one slot, or none
