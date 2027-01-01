@@ -140,6 +140,8 @@ public:
     void SetConstantPoolRegion(const std::vector<u8>& pool, size_t region_off);
 
     void ClearCache() override;
+    // After ClearCache: gives back what it keeps for the next translations. Only while no thread runs or looks up code.
+    void ReleaseMemory();
     /// x86sim-retail: drops every live-translated block (not the static image's) and gives their memory back: the code
     /// pages (but those holding a pointer in `pinned`), the block, link, fastmem, reloc and range records, the fast
     /// dispatch table. The caller holds the shared lock and knows no thread runs translated code. Returns code bytes
@@ -173,6 +175,7 @@ public:
     size_t SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id);
     void EndImageRegion();
     size_t LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id);
+    static size_t CountInImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id, const std::vector<u64>& descriptors);
     // Entries of a region file's block and link tables
     struct RegionBlock {
         u64 desc;

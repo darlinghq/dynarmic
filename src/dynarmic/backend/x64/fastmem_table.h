@@ -95,7 +95,7 @@ public:
     }
 
     // Sites of a region of code loaded on its own ([base, base + size), Jit::LoadImageRegion), like the loaded ones,
-    // sorted by offset. The entries stay where they are (in the region file's mapping) until RemoveRegions.
+    // sorted by offset. The entries stay where they are (in the region file's mapping) until ClearLoaded.
     void AddRegion(u64 rbase, u64 rsize, const StaticEntry* e, size_t n, std::vector<u64> cbs) {
         Region r{rbase, rsize, e, n, std::move(cbs)};
         const auto it = std::upper_bound(regions.begin(), regions.end(), rbase, [](u64 b, const Region& x) { return b < x.base; });
@@ -184,6 +184,13 @@ public:
         std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>>{}.swap(entries);
         decltype(overflow){}.swap(overflow);
         sorted = 0;
+    }
+
+    // The sites of the blocks loaded from an image cache or with a region go.
+    void ClearLoaded() {
+        std::vector<StaticEntry>{}.swap(loaded_entries);
+        loaded_callbacks.clear();
+        regions.clear();
     }
 
     size_t size() const { return entries.size() + overflow.size(); }

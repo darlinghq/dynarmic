@@ -1714,6 +1714,34 @@ size_t A64EmitX64::SaveImageRegion(std::FILE* f, const u8 key[16], u64 build_id)
     return static_cast<size_t>(hdr.code_file_off + hdr.code_size);
 }
 
+size_t A64EmitX64::CountInImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id, const std::vector<u64>& descriptors) {
+    RegionHeader hdr;
+    const u64 tables_size = ReadRegionHeader(fd, offset, key, build_id, hdr);
+    if (!tables_size) {
+        return 0;
+    }
+    const size_t map_size = static_cast<size_t>(sizeof hdr + tables_size);
+    void* const tables = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(offset));
+    if (tables == MAP_FAILED) {
+        return 0;
+    }
+    const RegionBlock* b = reinterpret_cast<const RegionBlock*>(static_cast<const u8*>(tables) + sizeof hdr);
+    const RegionBlock* const end = b + hdr.n_blocks;
+    size_t n = 0;
+    for (const u64 desc : descriptors) {
+        const u64 pc = RegionPC({desc});
+        b = std::lower_bound(b, end, pc, [](const RegionBlock& x, u64 v) { return RegionPC(x) < v; });
+        for (const RegionBlock* same = b; same != end && RegionPC(*same) == pc; ++same) {
+            if (same->desc == desc) {
+                ++n;
+                break;
+            }
+        }
+    }
+    munmap(tables, map_size);
+    return n;
+}
+
 size_t A64EmitX64::LoadImageRegion(int fd, u64 offset, const u8 key[16], u64 build_id) {
     RegionHeader hdr;
     const u64 tables_size = code.HostCallStack() && image_slots ? ReadRegionHeader(fd, offset, key, build_id, hdr) : 0;

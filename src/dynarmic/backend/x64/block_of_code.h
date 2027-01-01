@@ -71,6 +71,8 @@ public:
 
     /// Clears this block of code and resets code pointer to beginning.
     void ClearCache();
+    /// Gives the memory of the code back, after ClearCache and while nothing runs: all after the prelude reads as zeros.
+    void ReleaseMemory();
     /// Calculates how much space is remaining to use.
     size_t SpaceRemaining() const;
     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.

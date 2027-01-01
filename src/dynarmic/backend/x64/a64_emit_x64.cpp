@@ -2522,6 +2522,7 @@ void A64EmitX64::ClearCache() {
         }
     }
     fastmem_patch_info.ClearDynamic();  // other threads may still run the image's code
+    fastmem_patch_info.ClearLoaded();   // their code goes with the cache and the regions
     fastmem_recompile_markers.Clear();
     atomic_restart_sites.clear();
     loaded_markers.Clear();
@@ -2531,6 +2532,14 @@ void A64EmitX64::ClearCache() {
     image_relocs.clear();
     reloc_entries.clear();
     final_jump.reset();
+}
+
+void A64EmitX64::ReleaseMemory() {
+    decltype(block_descriptors){}.swap(block_descriptors);
+    block_descriptors.max_load_factor(0.9f);
+    patch_information.Release();
+    decltype(reloc_entries){}.swap(reloc_entries);
+    lf_map.Release();
 }
 
 size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
