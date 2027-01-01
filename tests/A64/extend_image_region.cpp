@@ -280,3 +280,48 @@ TEST_CASE("Extended image region: a file that does not fit is refused, and the r
     const bool same = Bytes(Save(builder)) == bytes;
     REQUIRE(same);
 }
+
+TEST_CASE("Image region: after a reset another file takes the place of the loaded one", "[a64][image_region]") {
+    const auto expected = Process{}.Run();
+    const File first = Part(nullptr, 0);
+    const File second = Part(&first, 1);
+    Process process;
+    REQUIRE(Load(process, first) > 0);
+    REQUIRE(process.Run() == expected);
+    A64::Jit::ResetCode(*process.shared);
+    REQUIRE(Load(process, second) > 0);
+    REQUIRE(process.Run() == expected);
+    REQUIRE(process.env.translated > 0);
+
+    // Saving goes through the sites of all loaded blocks: those of the first file are gone.
+    const File cache{std::tmpfile(), &std::fclose};
+    const u64 end = kCode + process.env.code.size() * 4;
+    REQUIRE(A64::Jit::SaveImageCache(*process.shared, cache.get(), kKey, 1, {{kCode, end}}) > 0);
+    REQUIRE(std::fflush(cache.get()) == 0);
+
+    // The same for the blocks of an image cache: it can be loaded again after a reset.
+    for (int round = 0; round < 2; round++) {
+        A64::Jit::ResetCode(*process.shared);
+        const auto bytes = Bytes(cache);
+        REQUIRE(A64::Jit::LoadImageCache(*process.shared, bytes.data(), bytes.size(), kKey, 1) > 0);
+        REQUIRE(Load(process, second) > 0);
+        REQUIRE(process.Run() == expected);
+        REQUIRE(process.env.translated == 0);
+    }
+}
+
+TEST_CASE("Image region: how many blocks of a list a file has", "[a64][image_region]") {
+    const File first = Part(nullptr, 0);
+    std::vector<u64> blocks;
+    for (size_t step = 0; step <= kSteps; step++) {
+        blocks.push_back(kCode + step * 24);
+    }
+    const auto count = [&](const File& file, u64 build) {
+        return A64::Jit::CountInImageRegion(fileno(file.get()), 0, kKey, build, blocks);
+    };
+    REQUIRE(count(first, 1) == kSteps / 3 + 1);
+    REQUIRE(count(first, 2) == 0);
+    REQUIRE(count(Whole(), 1) == kSteps + 1);
+    blocks = {kCode + 4, kCode + 24 * 3, kCode + 24 * 3, kCode + 24 * 4, ~u64{0} >> 8};
+    REQUIRE(count(first, 1) == 2);
+}

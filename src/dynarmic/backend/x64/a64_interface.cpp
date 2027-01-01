@@ -148,6 +148,8 @@ struct Jit::SharedCode final {
         emitter.ClearCache();
         interp_stub.store(nullptr, std::memory_order_relaxed);
         block_of_code.ClearCache();
+        emitter.ReleaseMemory();
+        block_of_code.ReleaseMemory();
     }
 
     const UserConfig conf;
@@ -350,6 +352,11 @@ void Jit::EndImageRegion(SharedCode& shared) {
 
 std::size_t Jit::LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id) {
     return shared.emitter.LoadImageRegion(fd, offset, key, build_id);
+}
+
+std::size_t Jit::CountInImageRegion(int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id,
+                                    const std::vector<std::uint64_t>& descriptors) {
+    return Backend::X64::A64EmitX64::CountInImageRegion(fd, offset, key, build_id, descriptors);
 }
 
 std::uint64_t Jit::ImageCacheGrowth(SharedCode& shared) {

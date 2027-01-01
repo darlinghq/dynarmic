@@ -237,6 +237,14 @@ void EmitX64::LockFreeBlockMap::Clear() {
     }
 }
 
+void EmitX64::LockFreeBlockMap::Release() {
+    Table* t = table.load(std::memory_order_relaxed);
+    const u64 mask = t->mask;
+    madvise(t, 16 + (mask + 1) * sizeof(Entry), MADV_DONTNEED);
+    t->mask = mask;
+    used = 0;
+}
+
 std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) {
     const auto iter = block_descriptors.find(descriptor);
     if (iter != block_descriptors.end()) {

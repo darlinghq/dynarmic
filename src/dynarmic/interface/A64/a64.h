@@ -68,8 +68,8 @@ public:
     /// Bytes of the shared code cache not yet used.
     static std::size_t SpaceRemaining(SharedCode& shared);
     /// Drops every translation of the shared cache and emits new code from the start of the cache again. Shared code
-    /// is otherwise never freed (see UserConfig::code_cache_low_water). The caller guarantees that no Jit on the
-    /// shared cache runs, or is inside a callback, until this returns.
+    /// is otherwise never freed (see UserConfig::code_cache_low_water). The memory goes back to the system. The caller
+    /// guarantees that no Jit on the shared cache runs, or is inside a callback, until this returns.
     static void ResetCode(SharedCode& shared);
     /// x86sim-retail: in a child forked with the translation lock held (LockShared in a pthread_atfork prepare
     /// handler): the lock as new. Unlocking it there fails (a recursive mutex checks its owner, whose thread id the
@@ -148,6 +148,10 @@ public:
     /// code taken by another region). The file's tables are trusted as far as its header allows: only load files of a
     /// trusted origin.
     static std::size_t LoadImageRegion(SharedCode& shared, int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id);
+    /// How many of these blocks (descriptors, in the order of their guest code) the region file open as fd has: whether it is
+    /// worth to load it. 0 as well when its header does not fit.
+    static std::size_t CountInImageRegion(int fd, std::uint64_t offset, const std::uint8_t key[16], std::uint64_t build_id,
+                                          const std::vector<std::uint64_t>& descriptors);
     /// Persistable blocks translated since the shared cache was created, loaded or reset.
     static std::uint64_t ImageCacheGrowth(SharedCode& shared);
     /// Of the blocks SaveImageCache would save for these ranges, those translated since the cache was last loaded or saved

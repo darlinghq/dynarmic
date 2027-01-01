@@ -435,6 +435,8 @@ protected:
         }
         void Set(u64 k, CodePtr c);
         void Clear();
+        // Empty, and its memory given back. Not while another thread looks something up: the table has no size meanwhile.
+        void Release();
         size_t MemoryBytes() const { return (table.load()->mask + 1) * sizeof(Entry); }
         static Table* Alloc(size_t n);
         static void Insert(Table* t, u64 k, CodePtr c);

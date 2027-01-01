@@ -510,6 +510,20 @@ void BlockOfCode::ClearCache() {
     other_part = {second_part};
 }
 
+void BlockOfCode::ReleaseMemory() {
+#ifndef _WIN32
+    constexpr uintptr_t kPage = 4096;
+    const uintptr_t from = (reinterpret_cast<uintptr_t>(code_begin) + kPage - 1) & ~(kPage - 1);
+    const uintptr_t to = reinterpret_cast<uintptr_t>(main_top + main_max) & ~(kPage - 1);
+    if (from < to) {
+        madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
+    }
+    if (overflow_ready) {
+        madvise(overflow_top, overflow_size, MADV_DONTNEED);
+    }
+#endif
+}
+
 void BlockOfCode::SplitMainRegion() {
     if (second_part || overflow_top || in_image) {
         return;
